@@ -104,6 +104,7 @@ def build_grade_result(
     needs_clarification: bool = False,
     feedback: str = "",
     confidence: float | None = None,
+    prompt: str = "",  # [local patch: P-016] 作答时的题面原文，随判分快照下发
 ) -> dict[str, Any]:
     """What the answered card shows once the gate has ruled on it.
 
@@ -128,6 +129,14 @@ def build_grade_result(
         "correct_label": label,
         "correct_body": str(choice_options.get(label) or "") if label else "",
         "explanation": str(explanation or ""),
+        # [local patch: P-016] 题面快照：选项顺序即卡片/判分 choice_map 的顺序。
+        # 上面的 learner_body 是"你选的选项正文"的唯一字段，correct_body 是
+        # "正确项正文"的唯一字段，这里直接复用，不另造 your_answer_body 重复字段。
+        "question": str(prompt or ""),
+        "options_as_seen": [
+            {"label": key, "body": value} for key, value in (choice_options or {}).items()
+        ],
+        "your_answer": picked,
     }
     if result:
         payload["result"] = result

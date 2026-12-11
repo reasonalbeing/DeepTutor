@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import json
 import logging
 from pathlib import Path
 import shutil
+from threading import Lock
 from typing import Any
 
 from llama_index.core.llms.mock import MockLLM
@@ -24,6 +26,84 @@ from .rerank import rerank_nodes
 logger = logging.getLogger(__name__)
 
 BM25_PERSIST_DIRNAME = "bm25_retriever"
+
+# [local patch: P-011] 节点级检索降权（start）
+# 官方没有任何"节点权重"机制：RRF 融合只按排名相加（1/(60+rank)），一个
+# "什么都能匹配上一点"的概述型 chunk（例如课件开头的目录页）会稳定插进每条
+# 查询的前几名，把真正讲细节的片段挤下去。这里提供**旁挂式**降权：
+#   <知识库根目录>/retrieval_weights.json
+#       = {"version": "version-1", "weights": {"<node_id>": 0.45}}
+# 文件不存在 ⇒ 完全走官方原逻辑，其它知识库零影响；权重只对候选分数做乘法
+# 并重排，**不删除任何内容**（该片段仍在索引里，仍可被召回，只是排后）。
+RETRIEVAL_WEIGHTS_FILENAME = "retrieval_weights.json"
+_WEIGHTS_CACHE: dict[str, tuple[float, dict[str, float], str]] = {}
+_WEIGHTS_CACHE_LOCK = Lock()
+
+
+def load_retrieval_weights(storage_dir: Path) -> dict[str, float]:
+    """Read optional per-node retrieval weights for one index version."""
+    version_dir = Path(storage_dir)
+    path = version_dir.parent / RETRIEVAL_WEIGHTS_FILENAME
+    try:
+        stat = path.stat()
+    except OSError:
+        return {}
+
+    cache_key = str(path)
+    with _WEIGHTS_CACHE_LOCK:
+        cached = _WEIGHTS_CACHE.get(cache_key)
+        if cached is not None and cached[0] == stat.st_mtime:
+            return cached[1] if cached[2] == version_dir.name else {}
+
+    weights: dict[str, float] = {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.warning("%s unreadable, keeping official ranking: %s", path, exc)
+        return {}
+
+    recorded_version = str(payload.get("version") or "")
+    if recorded_version and recorded_version != version_dir.name:
+        logger.warning(
+            "%s targets index version %r but %r is being read; ignoring weights.",
+            path.name,
+            recorded_version,
+            version_dir.name,
+        )
+        return {}
+
+    for node_id, value in (payload.get("weights") or {}).items():
+        try:
+            weight = float(value)
+        except (TypeError, ValueError):
+            continue
+        if 0.0 < weight < 1.0:
+            weights[str(node_id)] = weight
+
+    with _WEIGHTS_CACHE_LOCK:
+        if len(_WEIGHTS_CACHE) > 8:
+            _WEIGHTS_CACHE.clear()
+        _WEIGHTS_CACHE[cache_key] = (stat.st_mtime, weights, version_dir.name)
+    return weights
+
+
+def apply_retrieval_weights(nodes: list[Any], weights: dict[str, float]) -> list[Any]:
+    """Scale matching candidate scores and re-sort; drops nothing."""
+    if not weights or not nodes:
+        return nodes
+    for hit in nodes:
+        node_id = getattr(getattr(hit, "node", None), "node_id", "") or ""
+        weight = weights.get(node_id)
+        if weight is None:
+            continue
+        try:
+            hit.score = float(hit.score or 0.0) * weight
+        except (TypeError, ValueError):
+            continue
+    return sorted(nodes, key=lambda item: float(getattr(item, "score", 0.0) or 0.0), reverse=True)
+
+
+# [local patch: P-011] 节点级检索降权（end）
 _BM25_TOKEN_PATTERN_FILENAME = "token_pattern.txt"
 # Split word runs before adjacent dotted numbers, retaining single-character terms.
 # Check for an identifier only at the start of a digit run to avoid quadratic scans.
@@ -249,6 +329,11 @@ def retrieve_nodes(
         config=config,
     )
     candidates = retriever.retrieve(query)
+    # [local patch: P-011] 乘权重并重排后再截断（内容不删，只把排名压后）。
+    # 刻意**不**扩大 candidate_top_k：实测那样会改变 RRF 的打分池，把原本正确的
+    # 第 1 名挤掉（「什么是正态化处理」曾因此从 资料4 变成一段无关的多元回归公式）。
+    # 保持官方候选池不变，只在返回的 top_k 内部重排，其它查询的第 1 名不受影响。
+    candidates = apply_retrieval_weights(candidates, load_retrieval_weights(storage_dir))
     if not config.reranker_model:
         return candidates[: max(1, int(top_k))]
 

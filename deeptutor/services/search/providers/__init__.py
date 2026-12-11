@@ -74,7 +74,9 @@ def get_provider(name: str, **kwargs) -> BaseSearchProvider:
     name = name.lower()
     if name not in _PROVIDERS:
         if name in _DEPRECATED_UNSUPPORTED:
-            raise ValueError(f"Unsupported provider `{name}`: {_DEPRECATED_UNSUPPORTED[name]}")
+            raise ValueError(
+                f"Unsupported provider `{name}`: {_DEPRECATED_UNSUPPORTED[name]}"
+            )
         available = ", ".join(sorted(_PROVIDERS.keys()))
         deprecated = ", ".join(sorted(_DEPRECATED_UNSUPPORTED.keys()))
         raise ValueError(
@@ -171,6 +173,7 @@ def _register_builtin_providers() -> None:
     # Import for side effects (register_provider decorators).
     from . import (
         aliyun_iqs,
+        anysearch,  # [local patch: P-047]
         bocha,
         brave,
         deepseek,
@@ -193,6 +196,7 @@ def _register_builtin_providers() -> None:
 
     _ = (
         aliyun_iqs,
+        anysearch,  # [local patch: P-047]
         bocha,
         brave,
         deepseek,

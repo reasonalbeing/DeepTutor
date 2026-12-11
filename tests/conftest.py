@@ -221,6 +221,65 @@ def fake_llm_config() -> MagicMock:
     return cfg
 
 
+@pytest.fixture
+def task_model_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A tmp catalog whose task service names an offline model.
+
+    ``[local patch: P-060]`` conversation compaction now fails closed unless a
+    background task model resolves. Tests about compaction prompts, budgets,
+    replay or mastery memory request this fixture instead of depending on the
+    developer's installed settings (or silently running on the chat model).
+    They stub the provider separately, so nothing here reaches the network.
+    """
+    from deeptutor.services.config import model_catalog as model_catalog_module
+    from deeptutor.services.config.model_catalog import ModelCatalogService
+    from deeptutor.services.llm.config import clear_llm_config_cache
+
+    class _FakePathService:
+        def get_settings_file(self, name: str) -> Path:
+            return tmp_path / "settings" / f"{name}.json"
+
+    fake = _FakePathService()
+    monkeypatch.setattr(model_catalog_module, "get_path_service", lambda: fake)
+    service = ModelCatalogService(path=fake.get_settings_file("model_catalog"))
+    catalog = service.load()
+    catalog["services"]["llm"]["profiles"] = [
+        {
+            "id": "llm-1",
+            "name": "OpenAI",
+            "binding": "openai",
+            "base_url": "https://chat.invalid/v1",
+            "api_key": "sk-chat-test",
+            "models": [{"id": "chat-m", "model": "chat-model"}],
+        }
+    ]
+    catalog["services"]["llm"]["active_profile_id"] = "llm-1"
+    catalog["services"]["llm"]["active_model_id"] = "chat-m"
+    catalog["services"]["task"].update(
+        {
+            "profiles": [
+                {
+                    "id": "task-1",
+                    "name": "OpenAI",
+                    "binding": "openai",
+                    "base_url": "https://task.invalid/v1",
+                    "api_key": "sk-task-test",
+                    "models": [{"id": "task-m", "model": "task-model"}],
+                }
+            ],
+            "active_profile_id": "task-1",
+            "active_model_id": "task-m",
+        }
+    )
+    service.save(catalog)
+    monkeypatch.setattr(
+        ModelCatalogService, "get_instance", classmethod(lambda cls, path=None: service)
+    )
+    clear_llm_config_cache()
+    yield service
+    clear_llm_config_cache()
+
+
 @pytest.fixture(autouse=True)
 def _isolate_llm_config(request, monkeypatch):
     """Give every test the same resolved LLM config, and no cache to inherit.

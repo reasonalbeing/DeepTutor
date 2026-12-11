@@ -5,6 +5,8 @@ import { browserStorage } from "@/shared/storage";
 import { useCallback, useEffect, useState } from "react";
 
 import { apiFetch, apiUrl } from "@/lib/api";
+// [local patch: P-021] Share the settings GET with the capability probe.
+import { fetchSettingsSnapshot } from "@/lib/settings-snapshot";
 
 // Three-state autoplay model:
 //   • global default — persisted per-user (Settings › Voice → ui.voice_autoplay)
@@ -22,8 +24,7 @@ let inflight: Promise<boolean> | null = null;
 function fetchGlobalDefault(): Promise<boolean> {
   if (cachedGlobal !== null) return Promise.resolve(cachedGlobal);
   if (!inflight) {
-    inflight = apiFetch(apiUrl("/api/settings"))
-      .then((r) => (r.ok ? r.json() : null))
+    inflight = fetchSettingsSnapshot()
       .then((payload) => {
         cachedGlobal = Boolean(payload?.ui?.voice_autoplay);
         return cachedGlobal;

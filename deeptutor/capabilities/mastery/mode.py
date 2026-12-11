@@ -71,6 +71,10 @@ DEFAULT_MODE = STUDY
 TOOL_MODES: dict[str, frozenset[str]] = {
     "mastery_build": frozenset({OUTLINE}),
     "mastery_revise": frozenset({OUTLINE}),
+    # [local patch: P-055] Planning is design work, and a lesson may fill in
+    # the entry for the objective it is about to teach. Reviewing is re-testing
+    # what already exists, so it does not rewrite the plan.
+    "mastery_plan": frozenset({OUTLINE, STUDY}),
     "mastery_quiz": frozenset({STUDY, REVIEW}),
     "mastery_grade": frozenset({STUDY, REVIEW}),
     "mastery_assess": frozenset({STUDY, REVIEW}),

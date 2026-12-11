@@ -452,6 +452,10 @@ def _selected_artifact_files(paths, session_ids: set[str]) -> dict[str, list[str
                 )
     db = paths.get_chat_history_db()
     if db.exists():
+        # [local patch: P-045] Compressed snapshots hide their URLs from the raw
+        # regex below, so decode them before scanning for artifact files.
+        from deeptutor.services.session.metadata_codec import decode as _decode_meta
+
         with closing(sqlite3.connect(db)) as conn, conn:
             identifiers.update(
                 row[0]
@@ -466,6 +470,16 @@ def _selected_artifact_files(paths, session_ids: set[str]) -> dict[str, list[str
                         row["session_id"] if table == "messages" else row["turn_id"]
                     ) not in identifiers:
                         continue
+                    if table == "messages":
+                        # [local patch: P-045] Decode compressed snapshots first.
+                        decoded = _decode_meta(row["metadata_json"], None)
+                        if isinstance(decoded, dict):
+                            referenced_urls.update(
+                                re.findall(
+                                    r'/files/(?:outputs|workspace-items)/[^\s"\'<>\\)\]]+',
+                                    json.dumps(decoded, ensure_ascii=False),
+                                )
+                            )
                     for value in row:
                         if isinstance(value, str):
                             referenced_urls.update(
@@ -802,6 +816,11 @@ def _pocketbase_rebind(snapshot: Path, target_id: str | None) -> None:
 
 def _rebind_feature_urls(root: Path, target_id: str, *, included: set[str] | None = None) -> None:
     from deeptutor.services.file_io import atomic_write_text
+
+    # [local patch: P-045] Compressed snapshots need decode/rebind/re-encode.
+    from deeptutor.services.session.metadata_codec import PREFIX as _META_PREFIX
+    from deeptutor.services.session.metadata_codec import decode as _decode_meta
+    from deeptutor.services.session.metadata_codec import encode as _encode_meta
     from deeptutor.services.workspace.references import rebind_local_urls
 
     for path in _files(root):
@@ -834,6 +853,24 @@ def _rebind_feature_urls(root: Path, target_id: str, *, included: set[str] | Non
                     names = [row[1] for row in columns if str(row[2]).upper() in {"TEXT", "JSON"}]
                     for name in names:
                         column = '"' + name.replace('"', '""') + '"'
+                        if table == "messages" and name == "metadata_json":
+                            # Compressed rows never match the LIKE filters below,
+                            # so rebind inside the decoded payload and store it
+                            # back through the same codec.
+                            for rid, raw in conn.execute(
+                                f"SELECT rowid, {column} FROM {quoted} WHERE {column} LIKE ?",  # nosec B608 - quoted schema identifiers
+                                (_META_PREFIX + "%",),
+                            ).fetchall():
+                                decoded = _decode_meta(raw, None)
+                                if not isinstance(decoded, dict):
+                                    continue
+                                original = json.dumps(decoded, ensure_ascii=False)
+                                rebound = rebind_local_urls(original, target_id)
+                                if rebound != original:
+                                    conn.execute(
+                                        f"UPDATE {quoted} SET {column}=? WHERE rowid=?",  # nosec B608 - quoted schema identifiers
+                                        (_encode_meta(json.loads(rebound)), rid),
+                                    )
                         values = conn.execute(
                             f"SELECT DISTINCT {column} FROM {quoted} WHERE {column} LIKE '%/files/%' OR {column} LIKE '%/api/reading/%' OR {column} LIKE '%/api/video-learning/%'"  # nosec B608 - quoted schema identifiers
                         ).fetchall()

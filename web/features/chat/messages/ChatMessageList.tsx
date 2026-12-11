@@ -2,16 +2,31 @@
 
 import dynamic from "next/dynamic";
 import { UsageFooter } from "./UsageFooter";
-import { cumulativeMessageUsage, messageUsage } from "./usage-summary";
+// [local patch: P-024] Usage now flows through the memoised helpers in message-rows.
 import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ReactNode,
 } from "react";
+// [local patch: P-031] 只渲染一段连续行，避免长会话堆出十万级 DOM 节点。
+import {
+  CHAT_WINDOW_INITIAL_ROWS,
+  CHAT_WINDOW_LOAD_THRESHOLD_PX,
+  CHAT_WINDOW_STEP_ROWS,
+  chatWindowAround,
+  chatWindowStepRows,
+  chatWindowTail,
+  clampChatWindow,
+  extendChatWindow,
+  findScrollParent,
+  shouldLoadOlderRows,
+  type ChatWindowRange,
+} from "./chat-window";
 import {
   BookMarked,
   BookOpen,
@@ -53,6 +68,7 @@ import type {
   MessageRequestSnapshot,
 } from "@/features/chat/ChatStateAdapter";
 import { apiFetch, apiUrl } from "@/lib/api";
+import { scrollToChatTurn, turnAnchorKey } from "@/lib/chat-outline";
 import { notify } from "@/lib/notifications";
 import { docIconFor } from "@/lib/doc-attachments";
 import { isQuoteAttachment, quoteText } from "@/lib/quote-attachments";
@@ -75,12 +91,27 @@ import {
 } from "@/lib/quiz-types";
 import { extractVisualizeResult } from "@/lib/visualize-types";
 import type { StreamEvent } from "@/features/chat/model/protocol";
-import { hasVisibleMarkdownContent } from "@/lib/markdown-display";
+// [local patch: P-024] hasVisibleMarkdownContent moved into message-rows facts cache.
 import type { SelectedBookReference } from "@/lib/book-references";
 import type { SessionSummary } from "@/lib/session-api";
 import MessageThreadMarker from "./MessageThreadMarker";
+// [local patch: P-056] 对话流里的历史压缩记录（落库 system 行）与"正在压缩"状态条。
+import { CompactionNotice } from "./CompactionNotice";
+import {
+  isCompactionNoticeMessage,
+  isCompactionRunning,
+  readCompactionNotice,
+} from "@/lib/compaction-notice";
 import { buildVisiblePath, type SiblingInfo } from "@/lib/message-branches";
-import { turnAnchorKey } from "@/lib/chat-outline";
+import {
+  EMPTY_ATTACHMENTS,
+  cumulativeUsageForRows,
+  getAssistantFacts,
+  getConsultationHandler,
+  nextDeepResearchIndex,
+  pairMessageRows,
+} from "./message-rows"; // [local patch: P-018, P-024]
+
 import { readingPassageHref } from "@/lib/reading-citations";
 import { shouldSubmitOnEnter } from "@/lib/composer-keyboard";
 import { useImeComposing } from "@/lib/use-ime-composing";
@@ -178,6 +209,8 @@ interface ChatMessageItem {
   attachments?: MessageAttachment[];
   requestSnapshot?: MessageRequestSnapshot;
   parentMessageId?: number | null;
+  /** [local patch: P-056] 后端 metadata_json；压缩通知靠 `kind="compaction"` 识别。 */
+  metadata?: Record<string, unknown>;
   /** The server never accepted this submission (#1594) — rendered as an
    *  unsent message, not an ordinary sent one. */
   failedSubmission?: boolean;
@@ -1592,7 +1625,8 @@ export const UserMessage = memo(function UserMessage({
     });
     return () => { active = false; };
   }, [needsReplacement]);
-  if (msg.content.startsWith("[Quiz Performance]")) return null;
+  // [local patch: P-024-5] early return moved below the new useMemo so hooks
+  // are called unconditionally; the row still renders nothing.
   const canEdit =
     Boolean(onEdit) && typeof msg.id === "number" && !editDisabled && (!msg.failedSubmission || replacementAvailable);
   const discardDraft = async () => {
@@ -1641,7 +1675,10 @@ export const UserMessage = memo(function UserMessage({
   // the bubble (the sent-message mirror of the composer's tree).
   const snap = msg.requestSnapshot;
   const handedTo = parseAnswerBy(snap?.config?.answer_by);
-  const refTreeItems: ContextTreeItem[] = [
+  // [local patch: P-024-5] This array is rebuilt from many filter/map passes
+  // on every local edit keystroke. Memoising it on the same inputs is safe:
+  // every entry is derived only from these values and React never mutates it.
+  const refTreeItems: ContextTreeItem[] = useMemo(() => [
     ...(consultation ? [{
       key: `${consultation.kind}-${consultation.id}`,
       icon: consultation.kind === "partner_group" ? UsersRound : UserRound,
@@ -1649,7 +1686,8 @@ export const UserMessage = memo(function UserMessage({
       label: consultation.name,
       onClick: onOpenConsultation,
     }] : []),
-    ...(msg.attachments ?? []).filter((a) => !isQuoteAttachment(a)).map((a, ai): ContextTreeItem => {
+    // [local patch: P-024-1] shared empty array instead of a fresh [] per render
+    ...(msg.attachments ?? EMPTY_ATTACHMENTS).filter((a) => !isQuoteAttachment(a)).map((a, ai): ContextTreeItem => {
       const filename = a.filename || t("Attachment");
       const spec = docIconFor(filename);
       const src = a.type === "image" ? imageSrcForAttachment(a) : null;
@@ -1750,7 +1788,20 @@ export const UserMessage = memo(function UserMessage({
       kind: t("Memory"),
       label: file === "summary" ? t("Summary") : t("Profile"),
     })),
-  ];
+  // [local patch: P-024-5] closure inputs only; same order/keys/icons on every hit
+  ], [
+    msg,
+    snap,
+    consultation,
+    t,
+    agentKinds,
+    availableKbNames,
+    kbDisplayNames,
+    onOpenConsultation,
+    onPreviewAttachment,
+  ]);
+
+  if (msg.content.startsWith("[Quiz Performance]")) return null; // [local patch: P-024-5]
 
   return (
     <div key={`${msg.role}-${index}`} className="group flex justify-end">
@@ -1839,7 +1890,8 @@ export const UserMessage = memo(function UserMessage({
                 }
               />
             ) : null}
-            {(msg.attachments ?? []).filter(isQuoteAttachment).map((a, qi) => (
+            {/* [local patch: P-024-1] shared empty array, same rendered list */}
+            {(msg.attachments ?? EMPTY_ATTACHMENTS).filter(isQuoteAttachment).map((a, qi) => (
               <div
                 key={`quote-${qi}`}
                 className={`mb-1.5 line-clamp-3 whitespace-pre-line ${QUOTE_RULE_CLASS}`}
@@ -1982,6 +2034,9 @@ export const ChatMessageList = memo(function ChatMessageList({
   onOpenThread,
   onDeleteThread,
   onDetachThread,
+  rowBudget,
+  jumpTarget,
+  onCompactionRetried,
 }: {
   messages: ChatMessageItem[];
   isStreaming: boolean;
@@ -2066,6 +2121,22 @@ export const ChatMessageList = memo(function ChatMessageList({
   onDeleteThread?: (thread: SessionSummary) => Promise<void>;
   /** Detach a thread from this message without deleting its conversation. */
   onDetachThread?: (thread: SessionSummary) => Promise<void>;
+  /**
+   * [local patch: P-031] 只渲染末尾多少行。给定时为受控模式，由页面持有；
+   * 不传则用组件内部状态（默认 `CHAT_WINDOW_INITIAL_ROWS`）。
+   * 传 `Infinity` 表示全部渲染（跳转到很远的历史轮次时用）。
+   */
+  rowBudget?: number;
+  /**
+   * [local patch: P-031 fix] 大纲跳转目标。列表先开一个以目标行为中心的
+   * 窗口，再滚动过去；不再用 `Infinity` 把整段历史留在文档里。
+   */
+  jumpTarget?: { key: string; nonce: number } | null;
+  /**
+   * [local patch: P-056] 压缩记录上的"重试"跑完之后调用：让页面重新拉一次
+   * 会话，新的压缩记录才会出现在对话流里。
+   */
+  onCompactionRetried?: () => void;
 }) {
   const { t } = useTranslation();
   // One lookup for both bubbles; the map is memoized by the chat page, so a
@@ -2119,6 +2190,16 @@ export const ChatMessageList = memo(function ChatMessageList({
     [onLoadMessageTrace, onReleaseMessageTrace],
   );
 
+  // [local patch: P-024-3] One reverse pass gives every outline-preview parent
+  // the same next deep_research row that `slice(i + 1).findIndex(...)` used to
+  // find. Two separate useMemos each did that scan — O(n^2) with a fresh array
+  // per research turn. The index is read-only and depends only on the already
+  // memoised visibleMessages, so neither consumer changes which row it picks.
+  const nextDeepResearchByIdx = useMemo(
+    () => nextDeepResearchIndex(visibleMessages),
+    [visibleMessages],
+  );
+
   const deepResearchMergeMap = useMemo(() => {
     const map = new Map<
       number,
@@ -2132,13 +2213,9 @@ export const ChatMessageList = memo(function ChatMessageList({
       const resultEv = msg.events?.find((e) => e.type === "result");
       const meta = resultEv?.metadata as Record<string, unknown> | undefined;
       if (!meta?.outline_preview) continue;
-      const nextResearchAssistantIdx = visibleMessages
-        .slice(i + 1)
-        .findIndex(
-          (m) => m.role === "assistant" && m.capability === "deep_research",
-        );
-      if (nextResearchAssistantIdx === -1) continue;
-      const absoluteFollowupIdx = i + 1 + nextResearchAssistantIdx;
+      // [local patch: P-024-3] same row as the old slice(i+1).findIndex(...)
+      const absoluteFollowupIdx = nextDeepResearchByIdx[i];
+      if (absoluteFollowupIdx === -1) continue;
       const followup = visibleMessages[absoluteFollowupIdx];
       if (!isConfirmedResearchFollowup(followup.events)) continue;
       const mergedEvents = [...(msg.events ?? []), ...(followup.events ?? [])];
@@ -2150,7 +2227,7 @@ export const ChatMessageList = memo(function ChatMessageList({
       followupIndices.add(absoluteFollowupIdx);
     }
     return { mergedByParent: map, followupIndices };
-  }, [visibleMessages]);
+  }, [visibleMessages, nextDeepResearchByIdx]);
 
   // One pass for the whole conversation: a question posed in one turn can be
   // graded in a later one, and the card that asked it shows the verdict.
@@ -2179,11 +2256,9 @@ export const ChatMessageList = memo(function ChatMessageList({
       const resultEv = msg.events?.find((e) => e.type === "result");
       const meta = resultEv?.metadata as Record<string, unknown> | undefined;
       if (!meta?.outline_preview) continue;
-      const followup = visibleMessages
-        .slice(i + 1)
-        .find(
-          (m) => m.role === "assistant" && m.capability === "deep_research",
-        );
+      // [local patch: P-024-3] same first next deep_research row as before
+      const followupIdx = nextDeepResearchByIdx[i];
+      const followup = followupIdx === -1 ? undefined : visibleMessages[followupIdx];
       if (followup && isConfirmedResearchFollowup(followup.events)) {
         map.set(i, researchFollowupStatus(followup.events));
       } else {
@@ -2196,52 +2271,208 @@ export const ChatMessageList = memo(function ChatMessageList({
       }
     }
     return map;
-  }, [visibleMessages]);
+  }, [visibleMessages, nextDeepResearchByIdx]);
 
   const messageRows = useMemo(() => {
     // System messages are backend grounding (e.g. quiz follow-up context) and
     // must never be rendered as a chat bubble. Filter them out defensively in
     // addition to the hydration-time filter in UnifiedChatContext.
-    return visibleMessages
-      .map((msg, index) => ({ msg, originalIndex: index }))
-      .filter(({ msg, originalIndex }) => {
-        if (msg.role === "system") return false;
-        // Drop deep_research followup msgs — their events were merged
-        // into the parent (outline-preview) bubble.
-        if (deepResearchMergeMap.followupIndices.has(originalIndex))
-          return false;
-        return true;
-      })
-      .map(({ msg, originalIndex }) => {
-        // Splice in the merged event stream when this row owns a
-        // deep_research two-turn pair.
-        const merged = deepResearchMergeMap.mergedByParent.get(originalIndex);
-        const effectiveMsg: ChatMessageItem = merged
-          ? {
-              ...msg,
-              events: merged.mergedEvents,
-              content: merged.mergedContent,
-            }
-          : msg;
-        if (effectiveMsg.role === "user") {
-          return {
-            msg: effectiveMsg,
-            originalIndex,
-            pairedUserMessage: null as ChatMessageItem | null,
-          };
-        }
-        const pairedUserMessage =
-          [...visibleMessages.slice(0, originalIndex)]
-            .reverse()
-            .find((previous) => previous.role === "user") ?? null;
-        return { msg: effectiveMsg, originalIndex, pairedUserMessage };
+    // [local patch: P-018] Build the filtered list once, then pair each row
+    // with its preceding user message in one forward pass. The old code did a
+    // slice/reverse/find per assistant row (O(n^2) with a fresh array each
+    // time) and rebuilt consultationEvents inside the render loop.
+    const entries: { msg: ChatMessageItem; originalIndex: number }[] = [];
+    visibleMessages.forEach((msg, originalIndex) => {
+      if (msg.role === "system") {
+        // [local patch: P-056] 压缩通知是唯一要渲染的 system 行：它在对话流
+        // 里留一条分隔式记录。其它 system 消息（后端接地提示）照旧丢弃。
+        if (!isCompactionNoticeMessage(msg)) return;
+        entries.push({ msg, originalIndex });
+        return;
+      }
+      // Drop deep_research followup msgs — their events were merged
+      // into the parent (outline-preview) bubble.
+      if (deepResearchMergeMap.followupIndices.has(originalIndex)) return;
+      // Splice in the merged event stream when this row owns a
+      // deep_research two-turn pair.
+      const merged = deepResearchMergeMap.mergedByParent.get(originalIndex);
+      entries.push({
+        msg: merged
+          ? { ...msg, events: merged.mergedEvents, content: merged.mergedContent }
+          : msg,
+        originalIndex,
       });
+    });
+    return pairMessageRows(entries);
   }, [visibleMessages, deepResearchMergeMap]);
 
-  const usageByRow = useMemo(() => {
-    const totals = cumulativeMessageUsage(messageRows.map(row => row.msg));
-    return new Map(messageRows.map((row, index) => [row.originalIndex, totals[index]]));
-  }, [messageRows]);
+  // [local patch: P-031 fix] 窗口从"只保留末尾 budget 行"扩展成一段连续
+  // 区间：跳转时以目标行为中心开窗，定位完成后不会再把整段历史留在文档里；
+  // 滚动时向两侧扩，最多 `CHAT_WINDOW_MAX_ROWS` 行，回到末尾再收回尾部窗口。
+  const [internalRowBudget] = useState<number>(CHAT_WINDOW_INITIAL_ROWS);
+  const effectiveRowBudget = rowBudget ?? internalRowBudget;
+  const [windowRange, setWindowRange] = useState<ChatWindowRange>(() =>
+    chatWindowTail(messageRows.length, effectiveRowBudget),
+  );
+  const windowStart = windowRange.start;
+  const windowEnd = windowRange.end;
+  const windowedRows = messageRows.slice(windowStart, windowEnd);
+
+  // 受控预算（测试或别的 surface 传 rowBudget 时）仍然按尾部窗口解释。
+  useLayoutEffect(() => {
+    if (rowBudget === undefined) return;
+    setWindowRange(chatWindowTail(messageRows.length, rowBudget));
+  }, [rowBudget, messageRows.length]);
+
+  // 新消息/流式输出：原本贴着末尾就继续跟末尾；否则只把区间夹回文档范围。
+  useLayoutEffect(() => {
+    setWindowRange((prev) => {
+      if (prev.end >= messageRows.length - 1) {
+        return chatWindowTail(messageRows.length, effectiveRowBudget);
+      }
+      return clampChatWindow(prev, messageRows.length);
+    });
+  }, [messageRows.length, effectiveRowBudget]);
+
+  // 大纲跳转：先算出目标行索引，开一个前后各一屏的窗口；DOM 提交后滚动。
+  const handledJumpRef = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    if (!jumpTarget) return;
+    if (handledJumpRef.current === jumpTarget.nonce) return;
+    const index = messageRows.findIndex(
+      (row) => turnAnchorKey(row.msg, row.originalIndex) === jumpTarget.key,
+    );
+    if (index < 0) return;
+    handledJumpRef.current = jumpTarget.nonce;
+    setWindowRange(chatWindowAround(messageRows.length, index));
+    let inner = 0;
+    const outer = requestAnimationFrame(() => {
+      inner = requestAnimationFrame(() => {
+        const target = document.querySelector<HTMLElement>(
+          `[data-turn-key="${jumpTarget.key}"]`,
+        );
+        if (!target) return;
+        const scroller = findScrollParent(target);
+        if (scroller) {
+          scrollToChatTurn(scroller, jumpTarget.key, {
+            topOffset: 56,
+            flash: true,
+          });
+        }
+      });
+    });
+    return () => {
+      cancelAnimationFrame(outer);
+      if (inner) cancelAnimationFrame(inner);
+    };
+  }, [jumpTarget, messageRows]);
+
+  // 顶部插入前记住"当时最上面那一行"的屏幕位置，插入后按高度差补偿 scrollTop，
+  // 读者正在看的内容不会被顶走。这样不需要知道滚动容器归谁管。
+  const firstVisibleRowRef = useRef<HTMLDivElement | null>(null);
+  const pendingRevealAnchorRef = useRef<{ el: HTMLElement; top: number } | null>(null);
+  const revealingRef = useRef(false);
+  const lastVisibleRowRef = useRef<HTMLDivElement | null>(null);
+
+  const extendWindow = useCallback(
+    (direction: "up" | "down") => {
+      // 同一帧内只放一次：滚动事件是连发的，避免一次手势放出好几段。
+      if (revealingRef.current) return;
+      revealingRef.current = true;
+      window.requestAnimationFrame(() => {
+        revealingRef.current = false;
+      });
+      const anchor = firstVisibleRowRef.current;
+      if (direction === "up" && anchor) {
+        pendingRevealAnchorRef.current = {
+          el: anchor,
+          top: anchor.getBoundingClientRect().top,
+        };
+      }
+      // 补多少行看实测：按当前窗口里首尾两行的距离算平均行高，再按"一屏半"
+      // 折算所需行数，夹在 [CHAT_WINDOW_STEP_ROWS, CHAT_WINDOW_MAX_STEP_ROWS] 之间。
+      let step = CHAT_WINDOW_STEP_ROWS;
+      const lastRow = lastVisibleRowRef.current;
+      const rendered = windowedRows.length;
+      const scroller = anchor ? findScrollParent(anchor) : null;
+      if (anchor && lastRow && scroller && rendered > 1) {
+        const span = lastRow.getBoundingClientRect().top - anchor.getBoundingClientRect().top;
+        const avgRowHeight = span / (rendered - 1);
+        step = chatWindowStepRows(avgRowHeight, scroller.clientHeight);
+      }
+      setWindowRange((prev) =>
+        extendChatWindow(prev, messageRows.length, step, direction),
+      );
+    },
+    [messageRows.length, windowedRows.length],
+  );
+
+  // 滚到接近顶部/底部就向那一侧接一段。滚动事件不冒泡，所以在捕获阶段统一收：
+  // 只处理"包含本列表某一行的那个滚动容器"，不碰页面上其它滚动区域。
+  useEffect(() => {
+    const onScroll = (event: Event) => {
+      const target = event.target as HTMLElement | null;
+      if (!target || target.nodeType !== 1) return;
+      const anchor = firstVisibleRowRef.current;
+      if (!anchor || !target.contains(anchor)) return;
+      const nearTop = shouldLoadOlderRows(target.scrollTop, target.clientHeight);
+      const nearBottom =
+        target.scrollTop + target.clientHeight >=
+        target.scrollHeight - CHAT_WINDOW_LOAD_THRESHOLD_PX;
+      if (nearTop && windowStart > 0) {
+        extendWindow("up");
+        return;
+      }
+      if (!nearBottom) return;
+      // 回到末尾：收回尾部窗口，别让翻历史时放大的文档一直留着。
+      if (windowEnd >= messageRows.length - 1) {
+        setWindowRange(chatWindowTail(messageRows.length, effectiveRowBudget));
+        return;
+      }
+      extendWindow("down");
+    };
+    document.addEventListener("scroll", onScroll, true);
+    return () => document.removeEventListener("scroll", onScroll, true);
+  }, [
+    windowStart,
+    windowEnd,
+    messageRows.length,
+    effectiveRowBudget,
+    extendWindow,
+  ]);
+
+  useLayoutEffect(() => {
+    const pending = pendingRevealAnchorRef.current;
+    if (!pending) return;
+    pendingRevealAnchorRef.current = null;
+    const delta = pending.el.getBoundingClientRect().top - pending.top;
+    if (!delta) return;
+    const scroller = findScrollParent(pending.el);
+    if (scroller) scroller.scrollTop += delta;
+  }, [windowStart]);
+
+  // [local patch: P-018] Stable handlers are cached by the pure WeakMap helper;
+  // render does not read component refs, and stale event arrays are collectible.
+
+  // [local patch: P-024-4] Same prefix totals as cumulativeMessageUsage, but
+  // the per-message messageUsage result is memoised by the facts cache, so a
+  // streamed delta stops rescanning every settled row's events.
+  const usageByRow = useMemo(
+    () => cumulativeUsageForRows(messageRows),
+    [messageRows],
+  );
+
+  // [local patch: P-056] "正在压缩"必须持续可见，而压缩事件目前只会落进折叠
+  // trace 里。这里只读最后一条带事件的行的 stage 状态（倒序找 summarize_context），
+  // 不插入任何消息：同一阶段的多个 progress 事件不会重复出现，stage_end /
+  // error 一到就自然消失。扫描在第一条带事件的行就返回，不需要 memo。
+  let compactionRunning = false;
+  for (let idx = visibleMessages.length - 1; idx >= 0; idx -= 1) {
+    const events = visibleMessages[idx].events;
+    if (!events?.length) continue;
+    compactionRunning = isCompactionRunning(events);
+    break;
+  }
 
   const lastRenderedAssistantIndex = useMemo(() => {
     for (let idx = messageRows.length - 1; idx >= 0; idx -= 1) {
@@ -2279,7 +2510,10 @@ export const ChatMessageList = memo(function ChatMessageList({
 
   return (
     <>
-      {messageRows.map(({ msg, originalIndex, pairedUserMessage }, rowIndex) => {
+      {windowedRows.map(({ msg, originalIndex, pairedUserMessage, consultationEvents }, sliceIndex) => {
+        // [local patch: P-031] 行索引仍取全量数组的位置：下面的
+        // `messageRows[rowIndex + 1]`（配对的回复）与"最后一行"判断依赖它。
+        const rowIndex = windowStart + sliceIndex;
         const i = originalIndex;
         if (msg.role === "user") {
           const sib =
@@ -2289,13 +2523,19 @@ export const ChatMessageList = memo(function ChatMessageList({
             reply?.role === "assistant" && reply.parentMessageId === msg.id
               ? null
               : msg.orphanedFailedTurn;
-          const consultationEvents = reply?.role === "assistant"
-            ? (reply.events ?? []).filter(event => event.metadata?.trace_kind === "subagent_event")
-            : [];
+          // [local patch: P-018] consultationEvents is precomputed in the
+          // memoized row list; no per-render filter/allocation here.
           return (
             <div
               key={`${msg.role}-${i}`}
               className="w-full"
+              ref={
+                rowIndex === windowEnd - 1
+                  ? lastVisibleRowRef
+                  : rowIndex === windowStart
+                    ? firstVisibleRowRef
+                    : undefined
+              }
               data-chat-message-id={msg.id}
               data-chat-message-role={msg.role}
             >
@@ -2314,7 +2554,7 @@ export const ChatMessageList = memo(function ChatMessageList({
                 kbDisplayNames={kbDisplayNames}
                 showModeBadge={showModeBadge}
                 onOpenConsultation={consultationEvents.length && onOpenConsultation
-                  ? () => onOpenConsultation(consultationEvents)
+                  ? getConsultationHandler(consultationEvents, onOpenConsultation) // [local patch: P-018]
                   : undefined}
               />
               {orphanedFailure ? (
@@ -2355,25 +2595,42 @@ export const ChatMessageList = memo(function ChatMessageList({
           );
         }
 
+        if (msg.role === "system") {
+          // [local patch: P-056] 压缩通知：分隔式的一条记录，不是气泡。
+          const notice = readCompactionNotice(msg.metadata);
+          if (!notice) return null;
+          return (
+            <div
+              key={`${msg.role}-${i}`}
+              className="w-full"
+              data-chat-message-id={msg.id}
+              data-chat-message-role={msg.role}
+            >
+              <CompactionNotice
+                notice={notice}
+                fallbackText={msg.content}
+                sessionId={sessionId ?? null}
+                busy={isStreaming}
+                onRetried={onCompactionRetried}
+              />
+            </div>
+          );
+        }
+
         const isActiveAssistant =
           isStreaming && i === lastRenderedAssistantIndex;
         const msgDone = !isActiveAssistant;
-        const showActions = msgDone && hasVisibleMarkdownContent(msg.content);
-        const events = msg.events ?? [];
-        const terminalError = [...events].reverse().find(
-          (event) => event.type === "error" && Boolean(event.metadata?.turn_terminal),
-        ) ?? (!hasVisibleMarkdownContent(msg.content)
-          ? [...events].reverse().find((event) => event.type === "error")
-          : undefined);
-        const stopped = terminalError?.metadata?.status === "cancelled" ||
-          events.some((event) => event.type === "done" && event.metadata?.status === "cancelled");
-        const emptyResponse = !hasVisibleMarkdownContent(msg.content) &&
-          !msg.attachments?.length &&
-          !events.some((event) => ["result", "tool_call", "tool_result", "wait_for_input"].includes(event.type));
-        const terminalErrorRetryable = Boolean(
-          (terminalError?.metadata as { retryable?: boolean } | undefined)
-            ?.retryable,
-        );
+        // [local patch: P-024-2] Per-message facts come from an identity cache.
+        // The old code cloned+reversed `events` up to twice and scanned it
+        // twice more for EVERY assistant row on EVERY streamed delta; settled
+        // rows now reuse the result. msgDone still gates the chrome exactly as
+        // before, so no rendered output or interaction changes.
+        const facts = getAssistantFacts(msg);
+        const showActions = msgDone && facts.hasMarkdown;
+        const terminalError = facts.terminalError;
+        const stopped = facts.stopped;
+        const emptyResponse = facts.emptyResponse;
+        const terminalErrorRetryable = facts.terminalErrorRetryable;
         const isLastAssistant = i === lastRenderedAssistantIndex;
         const showRegenerate =
           !isStreaming &&
@@ -2404,17 +2661,25 @@ export const ChatMessageList = memo(function ChatMessageList({
             : null;
         const showDelete = deletableTurnUserId != null;
 
-        const costSummary = msgDone ? messageUsage(msg.events) : null;
+        const costSummary = msgDone ? facts.usage() : null; // [local patch: P-024-2]
 
         return (
           <div
             key={`${msg.role}-${i}`}
             className="w-full"
+            ref={
+              rowIndex === messageRows.length - 1
+                ? lastVisibleRowRef
+                : rowIndex === windowStart
+                  ? firstVisibleRowRef
+                  : undefined
+            }
             data-chat-message-id={msg.id}
             data-chat-message-role={msg.role}
           >
+            {/* [local patch: P-024-1] stable empty array for memoised children */}
             <InlineFileCardProvider
-              attachments={msg.attachments ?? []}
+              attachments={msg.attachments ?? EMPTY_ATTACHMENTS}
               events={msg.events}
               onOpen={onPreviewAttachment}
             >
@@ -2438,8 +2703,9 @@ export const ChatMessageList = memo(function ChatMessageList({
                 masteryAnswerRejections={masteryAnswerRejections}
               />
             </InlineFileCardProvider>
+            {/* [local patch: P-024-1] stable props for GeneratedFileCards useMemo */}
             <GeneratedFileCards
-              attachments={msg.attachments ?? []}
+              attachments={msg.attachments ?? EMPTY_ATTACHMENTS}
               events={msg.events}
               content={msg.content}
               onOpen={onPreviewAttachment}
@@ -2575,6 +2841,20 @@ export const ChatMessageList = memo(function ChatMessageList({
           </div>
         );
       })}
+      {compactionRunning ? (
+        // [local patch: P-056] 正在压缩：消息流尾部一条轻量状态条，跟着回合
+        // 一起出现/消失（stage_end 或 error 收尾）。这里不排一个假消息，
+        // 免得刷新后多出一条并不存在的记录。
+        <div
+          role="status"
+          aria-live="polite"
+          data-compaction-running="true"
+          className="flex w-full items-center justify-center gap-2 py-1 text-[11.5px] leading-[1.5] text-[var(--muted-foreground)]"
+        >
+          <Loader2 aria-hidden="true" className="h-3 w-3 animate-spin" />
+          <span>{t("Compacting conversation history…")}</span>
+        </div>
+      ) : null}
     </>
   );
 });

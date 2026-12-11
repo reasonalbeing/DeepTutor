@@ -51,64 +51,72 @@ def test_edit_reorder_preserves_existing_module_and_objective_ids() -> None:
     assert [module.order for module in modules] == [0, 1]
 
 
-@pytest.mark.parametrize(
-    "module_id, counts, count, accepted",
-    [
-        ("topic_m0", {"topic_m0": 8}, 8, True),
-        ("topic_m0", {"topic_m0": 8}, 9, False),
-        ("draft-new", {"topic_m0": 8}, 8, False),
-        ("draft-new", {"draft-new": 8}, 8, False),
-        ("topic_m0", {"topic_m0": 3}, 8, False),
-        ("topic_m0", None, 8, False),
-    ],
-)
-def test_legacy_edit_budget_is_bound_to_the_existing_region(
-    module_id: str, counts: dict[str, int] | None, count: int, accepted: bool
-) -> None:
-    points = [(f"kp{index}", f"Objective {index}") for index in range(count)]
-    if not accepted:
-        with pytest.raises(TopicGenerationError, match="at most .* waypoints"):
-            materialize_modules(
-                "topic",
-                [_module(module_id, *points)],
-                strict=True,
-                existing_module_ids={"topic_m0"},
-                existing_objective_ids={point_id for point_id, _ in points},
-                existing_objective_counts=counts,
-            )
-        return
-
+def test_strict_region_accepts_more_than_seven_waypoints() -> None:
+    # The old seven-waypoint budget is what made a model cram several
+    # objectives into one point. A knowledge point may now be as fine as the
+    # subject requires, so the count is unbounded.
+    points = [(f"kp{index}", f"Objective {index}") for index in range(9)]
     modules = materialize_modules(
         "topic",
-        [_module(module_id, *reversed(points))],
+        [_module("topic_m0", *points)],
         strict=True,
         existing_module_ids={"topic_m0"},
         existing_objective_ids={point_id for point_id, _ in points},
-        existing_objective_counts=counts,
     )
     assert [point.id for point in modules[0].knowledge_points] == [
-        point_id for point_id, _ in reversed(points)
+        point_id for point_id, _ in points
     ]
 
 
-def test_duplicate_region_id_does_not_reuse_the_legacy_edit_budget() -> None:
+def test_sections_carry_any_number_of_points_and_keep_their_order() -> None:
+    raw = [
+        {
+            "name": "Chapter",
+            "objective": "Assess each mechanism separately",
+            "sections": [
+                {
+                    "name": "First",
+                    "knowledge_points": [
+                        {"name": f"Point {index}", "type": "concept"} for index in range(9)
+                    ],
+                },
+                {
+                    "name": "Second",
+                    "knowledge_points": [{"name": "Later point", "type": "memory"}],
+                },
+            ],
+        }
+    ]
+
+    modules = materialize_modules("topic", raw, strict=True)
+
+    module = modules[0]
+    assert [section.name for section in module.sections] == ["First", "Second"]
+    assert module.sections[0].order == 0
+    assert module.sections[1].order == 1
+    assert len(module.knowledge_points) == 10
+    assert [kp.section_id for kp in module.knowledge_points[:9]] == [module.sections[0].id] * 9
+    assert module.knowledge_points[9].section_id == module.sections[1].id
+
+
+def test_duplicate_region_id_does_not_duplicate_its_points() -> None:
     points = [(f"kp{index}", f"Objective {index}") for index in range(8)]
     raw = [_module("topic_m0", *points), _module("topic_m0", *points)]
-    with pytest.raises(TopicGenerationError, match="region 2 may have at most 7 waypoints"):
-        materialize_modules(
-            "topic",
-            raw,
-            strict=True,
-            existing_module_ids={"topic_m0"},
-            existing_objective_ids={point_id for point_id, _ in points},
-            existing_objective_counts={"topic_m0": 8},
-        )
+    modules = materialize_modules(
+        "topic",
+        raw,
+        strict=True,
+        existing_module_ids={"topic_m0"},
+        existing_objective_ids={point_id for point_id, _ in points},
+    )
+    assert len(modules) == 2
+    assert modules[0].knowledge_points and modules[1].knowledge_points
 
 
-def test_new_draft_regions_keep_the_generation_limit() -> None:
+def test_new_draft_regions_keep_every_generated_waypoint() -> None:
     points = [(f"kp{index}", f"Objective {index}") for index in range(8)]
     modules = materialize_modules("topic", [_module("draft", *points)])
-    assert len(modules[0].knowledge_points) == 7
+    assert len(modules[0].knowledge_points) == 8
 
 
 def test_new_objective_never_reuses_an_existing_or_deleted_position_id() -> None:

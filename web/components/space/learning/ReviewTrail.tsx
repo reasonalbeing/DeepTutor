@@ -384,6 +384,13 @@ export function ReviewTrail({
                 <span className="block truncate text-xs font-medium text-[var(--foreground)]">
                   {review.knowledge_point_name}
                 </span>
+                {(review.chapter_name || review.section_name) && (
+                  <span className="block truncate text-[10px] text-[var(--muted-foreground)]/80">
+                    {[review.chapter_name, review.section_name]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </span>
+                )}
                 <span className="text-[10px] text-[var(--muted-foreground)]">
                   {review.due
                     ? t("Ready now")

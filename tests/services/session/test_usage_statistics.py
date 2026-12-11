@@ -332,3 +332,137 @@ def test_cost_report_is_read_as_utf8_regardless_of_locale(tmp_path, monkeypatch)
     recovered = recover_summary({"total_tokens": 120, "total_calls": 2}, [event])
     assert "by_model" in recovered
     assert recovered["by_model"] == {"model-a": {"prompt_tokens": 60, "completion_tokens": 60}}
+
+
+def _pre_p022_usage_records(store, start_at, end_at):
+    """Exact oracle of the old double-decode algorithm, plus its decode calls.
+
+    Kept local to this test module so the equivalence and call-count claims can
+    be checked against the previous behaviour without touching production code.
+    """
+    import json
+
+    calls = []
+
+    def loads(value, default):
+        calls.append(value)
+        if not value:
+            return default
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return default
+
+    with store._connect() as conn:
+        rows = conn.execute(
+            """SELECT m.id, m.session_id, m.created_at, m.events_json, m.metadata_json AS message_metadata, t.id AS turn_id,
+                      e.type, e.metadata_json
+               FROM messages AS m
+               LEFT JOIN turns AS t
+                 ON t.assistant_message_id = m.id AND t.session_id = m.session_id
+               LEFT JOIN turn_events AS e
+                 ON e.turn_id = t.id AND (e.type IN ('result', 'done') OR json_extract(e.metadata_json, '$.model') IS NOT NULL)
+               WHERE m.role = 'assistant' AND m.created_at >= ? AND m.created_at < ?
+                 AND substr(m.session_id, 1, 9) != 'imported_'
+               ORDER BY m.created_at, m.id, e.seq""",
+            (start_at, end_at),
+        )
+        records = {}
+        event_map = {}
+        metadata = {}
+        for row in rows:
+            mid = row["id"]
+            if mid not in records:
+                records[mid] = {
+                    "session_id": row["session_id"],
+                    "turn_id": row["turn_id"],
+                    "created_at": row["created_at"],
+                    "summaries": summaries_from_events(
+                        loads(row["events_json"], []),
+                        loads(row["message_metadata"], {}),
+                    ),
+                }
+                event_map[mid] = []
+                metadata[mid] = loads(row["message_metadata"], {})
+            if row["type"]:
+                event_map[mid].append(
+                    {"type": row["type"], "metadata": loads(row["metadata_json"], {})}
+                )
+    for mid, record in records.items():
+        canonical = summaries_from_events(event_map[mid], metadata[mid])
+        if canonical:
+            record["summaries"] = canonical
+    return list(records.values()), calls
+
+
+@pytest.mark.asyncio
+async def test_usage_records_decodes_message_metadata_once(tmp_path, monkeypatch):
+    from deeptutor.services.session import sqlite_store as store_module
+
+    store = SQLiteSessionStore(tmp_path / "usage-once.db")
+    session = await store.create_session()
+
+    # A summary without call_details/model forces recover_summary to consult the
+    # message metadata, so the decoded dict actually affects the result.
+    raw = {"total_tokens": 120, "prompt_tokens": 100, "completion_tokens": 20, "total_calls": 1}
+    meta_a = {"model_turn": {"route": {"provider": "zhipu", "model": "glm-a"}}}
+    meta_b = {"model_turn": {"route": {"provider": "zhipu", "model": "glm-b"}}}
+
+    await store.add_message(session["id"], "user", "private prompt")
+    await store.add_message(
+        session["id"], "assistant", "legacy reply", events=events(raw), metadata=meta_a
+    )
+    native_id = await store.add_message(
+        session["id"], "assistant", "native reply", metadata=meta_b
+    )
+    await store.add_message(session["id"], "assistant", "no metadata reply", events=events(raw))
+    broken_id = await store.add_message(
+        session["id"],
+        "assistant",
+        "broken metadata reply",
+        events=events(raw),
+        metadata={"model_turn": {"route": {"model": "glm-d"}}},
+    )
+    with store._connect() as conn:
+        conn.execute(
+            "UPDATE messages SET metadata_json = ? WHERE id = ?", ("{not json", broken_id)
+        )
+        meta_strings = [
+            row[0]
+            for row in conn.execute(
+                "SELECT metadata_json FROM messages WHERE role = 'assistant'"
+            )
+        ]
+
+    turn = await store.create_turn(session["id"])
+    await store.link_turn_message(turn["id"], native_id)
+    await store.append_turn_events(turn["id"], events(raw))
+
+    expected, old_calls = _pre_p022_usage_records(store, 0, 9999999999)
+
+    real_loads = store_module._json_loads
+    new_calls = []
+
+    def counting_loads(value, default):
+        new_calls.append(value)
+        return real_loads(value, default)
+
+    monkeypatch.setattr(store_module, "_json_loads", counting_loads)
+    try:
+        actual = await store.usage_records(0, 9999999999)
+    finally:
+        monkeypatch.undo()
+
+    # Field-by-field equivalence (dict/list equality also verifies record order).
+    assert actual == expected
+    models = [summary_.get("model") for record in actual for summary_ in record["summaries"]]
+    assert "glm-a" in models  # legacy seed path used message metadata
+    assert "glm-b" in models  # canonical turn-event path used the same dict
+    assert "glm-d" not in models  # malformed metadata fell back to {}
+    assert "private" not in str(actual)
+
+    # The same metadata JSON was decoded twice before P-022, once now.
+    assert len(meta_strings) == 4
+    for value in meta_strings:
+        assert old_calls.count(value) == 2
+        assert new_calls.count(value) == 1

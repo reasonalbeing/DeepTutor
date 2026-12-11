@@ -183,7 +183,20 @@ class MasteryLoopCapability:
             updated["_session_id"] = str(context.session_id or "").strip()
             updated["_turn_id"] = str(context.metadata.get("turn_id") or "").strip()
             if tool_name == "mastery_profile":
-                updated["_learner_message"] = context.user_message or ""
+                # [local patch: mastery-ask-user-evidence] The learner's
+                # intake answers arrive through ``ask_user``, not
+                # ``context.user_message``, yet the tutor quotes them as
+                # ``evidence``. Join both so the quote is found instead of the
+                # update being rejected as fabricated. Still "what the learner
+                # said this turn", only now complete.
+                replies = "\n".join(
+                    text
+                    for reply in (state.get("ask_user_replies") or [])
+                    if (text := str(reply or "").strip())
+                )
+                updated["_learner_message"] = "\n".join(
+                    part for part in ((context.user_message or ""), replies) if part
+                )
                 selection = int(state.get("profile_selection", 0)) + 1
                 state["profile_selection"] = selection
                 state["profile_write_pending"] = True
@@ -285,6 +298,48 @@ class MasteryLoopCapability:
             updated["_tutoring_path_id"] = path_id
             return updated
         return kwargs
+
+    async def on_user_resume(
+        self,
+        context: UnifiedContext,
+        ask_user: dict[str, Any],
+        *,
+        reply_text: str,
+        answers: list[dict[str, str]] | None,
+    ) -> None:
+        """Record what the learner said on an ``ask_user`` card.
+
+        # [local patch: mastery-ask-user-evidence] The intake round asks its
+        # questions through ``ask_user``, so the learner's answers arrive here
+        # as a reply and never become ``context.user_message`` — that still
+        # holds the message that opened the turn. The tutor then quotes an
+        # answer as ``evidence`` for ``mastery_profile``, which validates every
+        # quote against ``_learner_message``, and the call failed as fabricated.
+        # Accumulate the replies (several cards in one turn append, never
+        # replace) so :meth:`augment_kwargs` can put the learner's own words
+        # onto the message it hands the profile tool.
+        """
+        if not self.is_active(context):
+            return
+        try:
+            replies = [text for text in (str(reply_text or "").strip(),) if text]
+            for answer in answers or ():
+                if not isinstance(answer, dict):
+                    continue
+                text = str(answer.get("text") or "").strip()
+                if text:
+                    replies.append(text)
+            if not replies:
+                return
+            state = context.extension("mastery")
+            recorded = state.get("ask_user_replies")
+            if not isinstance(recorded, list):
+                recorded = state["ask_user_replies"] = []
+            recorded.extend(replies)
+        except Exception:
+            # Bookkeeping, never the turn: a failure here must not interrupt
+            # the reply the loop is still resolving.
+            logger.warning("Failed to record ask_user replies for mastery", exc_info=True)
 
     def settlement_recovery(self, context: UnifiedContext) -> tuple[str, tuple[str, ...]] | None:
         """Spend one final card-only round when a failed quiz's source was repaired."""
@@ -408,6 +463,13 @@ class MasteryLoopCapability:
         if final_text.strip():
             # A tool-less finish round already wrote the answer; the card was
             # posed earlier in the turn and has nothing to override.
+            return with_notice(None)
+        # [local patch: P-004] A bare tool round (e.g. a redundant
+        # mastery_quiz resume) says nothing, so ending the turn here leaves the
+        # learner an empty bubble. Leave the loop alone instead and let its
+        # empty-finish nudge ask the model once for a reply.
+        snapshot = context.extension("published_assistant_content").get("snapshot")
+        if not (snapshot() if callable(snapshot) else ()):
             return with_notice(None)
         state["card_posted"] = False
         return with_notice("")
@@ -605,6 +667,41 @@ class MasteryLoopCapability:
             f"engine reports: {outcome}" + (f' (they answered "{picked}")' if picked else "") + ".",
             str(result.get("feedback") or ""),
         ]
+        # [local patch: P-016] Reproduce the exact card the learner saw, so the
+        # model grades against this turn's options instead of a remembered one.
+        snap_question = str(result.get("question") or "").strip()
+        snap_options = result.get("options_as_seen")
+        snap_lines: list[str] = []
+        if snap_question:
+            snap_lines.append(f"Question on the card: {snap_question}")
+        if isinstance(snap_options, list):
+            for option in snap_options:
+                if isinstance(option, dict):
+                    snap_lines.append(
+                        f"  {option.get('label', '')}={option.get('body', '')}"
+                    )
+        snap_letter = str(result.get("your_answer") or learner_answer or "").strip()
+        snap_body = str(result.get("learner_body") or "").strip()
+        if snap_letter:
+            snap_lines.append(
+                f"You chose: {snap_letter}" + (f" ({snap_body})" if snap_body else "")
+            )
+        snap_correct_letter = str(result.get("correct_label") or "").strip()
+        snap_correct_body = str(result.get("correct_body") or "").strip()
+        if snap_correct_letter or snap_correct_body:
+            snap_lines.append(
+                f"Correct option: {snap_correct_letter}"
+                + (f" ({snap_correct_body})" if snap_correct_body else "")
+            )
+        if snap_lines:
+            lines.append(
+                "[Mastery] Answer exactly as the card showed it (graded snapshot):\n"
+                + "\n".join(snap_lines)
+                + "\nJudge the learner's answer ONLY against the question and options "
+                "reproduced above (the exact card they saw). Never describe or quote an "
+                "option that is not in this list, and never carry over a letter or "
+                "option text from an earlier question."
+            )
         if result.get("final") is False or outcome == "ungraded":
             lines.append(
                 "This is not a final grade and created no mastery penalty. Ask for the needed clarification, preserve the same question, and assess an explicit revised learner answer. Do not infer a wrong answer or replace this question automatically."

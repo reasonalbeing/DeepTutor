@@ -22,6 +22,7 @@ from urllib import error as urlerror
 from urllib import parse as urlparse
 from urllib import request as urlrequest
 
+from deeptutor.api.temp_env import ensure_usable_temp
 from deeptutor.runtime.banner import labels_for, print_banner, resolve_language
 from deeptutor.runtime.home import (
     DEEPTUTOR_HOME_ENV,
@@ -1637,6 +1638,10 @@ def start(
     _log(f"{_t('start.frontend_runtime')}: {frontend.kind}")
     _log(_t("start.press_ctrl_c"))
 
+    # [local patch: temp-dir-guard] Children (backend uvicorn, Node frontend)
+    # copy this environment, so make sure the temp directory they inherit
+    # actually accepts new files before the copy happens.
+    ensure_usable_temp(runtime_home)
     common_env = os.environ.copy()
     common_env.update(runtime_env)
     common_env[DEEPTUTOR_HOME_ENV] = str(runtime_home)

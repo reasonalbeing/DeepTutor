@@ -768,6 +768,13 @@ async def prepare_lesson(
         "focus": focus,
         "learner_request": learner_request,
     }
+    # [local patch: P-055] The plan narrows what evidence this preparation asks
+    # for; a missing entry simply leaves preparation as it was.
+    from deeptutor.learning.teaching_plan import point_context
+
+    plan_context = point_context(progress.teaching_plan, kp_id)
+    if plan_context:
+        learning_context["teaching_plan"] = plan_context
 
     await status("finding_sources")
     query_result = await _ask(

@@ -46,11 +46,11 @@ test("route reorder carries stable ids while normalizing positional fields", () 
 
   const reorderedWaypoints = moveRouteWaypoint(draft(), 0, 1, 0);
   assert.deepEqual(
-    reorderedWaypoints.modules[0].knowledge_points.map((point) => point.id),
+    (reorderedWaypoints.modules[0].knowledge_points ?? []).map((point) => point.id),
     ["kp2", "kp1"],
   );
   assert.ok(
-    reorderedWaypoints.modules[0].knowledge_points.every(
+    (reorderedWaypoints.modules[0].knowledge_points ?? []).every(
       (point) => point.module_id === "m1",
     ),
   );
@@ -59,7 +59,7 @@ test("route reorder carries stable ids while normalizing positional fields", () 
 test("route validation catches every draft shape the API would reject", () => {
   const invalid = draft();
   invalid.modules[0].name = "  ";
-  invalid.modules[0].knowledge_points[0].name = "";
+  invalid.modules[0].knowledge_points![0].name = "";
   invalid.modules[1].knowledge_points = [];
 
   assert.equal(isRouteDraftValid(invalid), false);

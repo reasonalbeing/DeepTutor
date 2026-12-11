@@ -109,6 +109,10 @@ const nextConfig = {
     NEXT_PUBLIC_APP_VERSION: APP_VERSION,
     NEXT_PUBLIC_API_BASE,
     NEXT_PUBLIC_AUTH_ENABLED,
+    // [local patch: P-034] 每次构建的版本戳。前端与 proxy 都用它判断
+    // "客户端手里的是不是旧版本的缓存"；默认取构建时刻，可用环境变量钉住。
+    NEXT_PUBLIC_BUILD_ID:
+      process.env.DEEPTUTOR_BUILD_ID || String(Date.now()),
   },
 
   // Standalone output: self-contained server.js + minimal node_modules

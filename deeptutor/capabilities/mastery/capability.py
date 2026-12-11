@@ -64,6 +64,9 @@ class MasteryPathCapability(TurnCapability):
         )
         context.metadata["mastery_mode"] = True
         context.metadata["mastery_path_id"] = binding.path_id
+        from deeptutor.capabilities.mastery.notices import attach_outline_notice
+
+        await attach_outline_notice(context)
         pipeline = MasteryLoopPipeline(language=context.language)
         concrete_stream = cast(StreamBus, stream)
         if context.metadata.get("mastery_path_lease_managed"):

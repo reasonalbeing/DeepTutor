@@ -65,11 +65,20 @@ class TaskKind(StrEnum):
     CHAT_ASK_HINT = "chat_ask_hint"
     MASTERY_ASK_HINT = "mastery_ask_hint"
     MASTERY_GOAL_NAME = "mastery_goal_name"
+    # [local patch: P-014] independent model pin for mastery semantic grading
+    # (judge_answers: mastery_assess / mastery_grade / repair). Adding the kind
+    # exposes a row on the Task Models settings page; no call site is wired yet
+    # (user decision 2026-11-21: add config first, wire it in a later round).
+    MASTERY_ASSESSMENT = "mastery_assessment"
     READING_ASK_HINT = "reading_ask_hint"
     READING_QUIZ = "reading_quiz"
     READING_VOCABULARY = "reading_vocabulary"
     READING_TRANSLATION = "reading_translation"
     READING_GUIDANCE = "reading_guidance"
+    # [local patch: P-060] conversation compaction is background work, not the
+    # conversation itself. It must run on the task model the user configured,
+    # never silently on whatever model the turn is chatting with.
+    CONTEXT_SUMMARY = "context_summary"
 
 
 @dataclass(frozen=True)
@@ -86,8 +95,10 @@ TASK_KINDS: tuple[TaskKindSpec, ...] = (
     TaskKindSpec(TaskKind.SESSION_TITLE, "chat"),
     TaskKindSpec(TaskKind.CHAT_STARTERS, "chat"),
     TaskKindSpec(TaskKind.CHAT_ASK_HINT, "chat"),
+    TaskKindSpec(TaskKind.CONTEXT_SUMMARY, "chat"),  # [local patch: P-060]
     TaskKindSpec(TaskKind.MASTERY_GOAL_NAME, "mastery"),
     TaskKindSpec(TaskKind.MASTERY_ASK_HINT, "mastery"),
+    TaskKindSpec(TaskKind.MASTERY_ASSESSMENT, "mastery"),  # [local patch: P-014]
     TaskKindSpec(TaskKind.READING_ASK_HINT, "reading"),
     TaskKindSpec(TaskKind.READING_VOCABULARY, "reading"),
     TaskKindSpec(TaskKind.READING_TRANSLATION, "reading"),
@@ -252,6 +263,106 @@ def task_llm_scope(kind: TaskKind) -> Iterator[LLMConfig | None]:
         llm_config_module.reset_scoped_llm_config(token)
 
 
+# [local patch: P-060] A strict scope is for background work that is *worse*
+# than useless on the wrong model. Compaction is the proof: running it on the
+# conversation model spends the learner's reasoning budget on its own history,
+# and its failures were indistinguishable from "the conversation model got
+# slow". The silent-inherit scope above stays as it is for titles and hints;
+# this one fails closed and never calls anything.
+class TaskModelUnavailable(RuntimeError):
+    """A strict task scope has no usable task model to install.
+
+    The message carries only the kind and a fixed reason code — never a
+    provider payload, endpoint or credential.
+    """
+
+    error_code = "task_model_unavailable"
+    retryable = False
+
+    def __init__(self, kind: TaskKind | str, reason: str) -> None:
+        self.kind = str(kind)
+        self.reason = reason
+        super().__init__(
+            f"Task model unavailable for {self.kind} ({reason}); "
+            "the call was not sent to the conversation model."
+        )
+
+
+def _strict_task_catalog(catalog: dict[str, Any], kind: TaskKind | str) -> dict[str, Any]:
+    """Return the catalog with this kind's task service, or the reason it cannot.
+
+    ``task_override`` deliberately reads a half-written pin as absent so a
+    title is never failed over it. For a strict scope that leniency would be a
+    silent fallback to whatever the global task model is, so a pin that exists
+    but does not validate is an error here.
+    """
+    overrides = _task_service(catalog).get(TASK_OVERRIDES_KEY)
+    if isinstance(overrides, dict) and str(kind) in overrides:
+        if task_override(catalog, kind) is None:
+            raise TaskModelUnavailable(kind, "invalid_override")
+    return catalog_for_task(catalog, kind)
+
+
+@contextmanager
+def strict_task_llm_scope(kind: TaskKind) -> Iterator[LLMConfig]:
+    """Install the task model for *kind*, or raise :class:`TaskModelUnavailable`.
+
+    Every failure mode of ``task_llm_scope`` that silently inherits —
+    unreadable catalog, global or per-kind ``inherit``, no usable model, a
+    broken reference — is a hard error here, before any agent is constructed
+    and therefore before any model call. The installed config lasts for the
+    whole block (agent construction, every stream attempt and retry) and is
+    restored to the caller's chat scope in ``finally``.
+    """
+    try:
+        catalog = get_model_catalog_service().load()
+    except Exception:
+        raise TaskModelUnavailable(kind, "catalog_unreadable") from None
+
+    try:
+        staged = _strict_task_catalog(catalog, kind)
+    except TaskModelUnavailable:
+        raise
+    except Exception:
+        raise TaskModelUnavailable(kind, "invalid_override") from None
+
+    service = _task_service(staged)
+    if service.get("mode") == "inherit":
+        raise TaskModelUnavailable(kind, "inherit")
+    try:
+        configured = task_service_configured(staged)
+    except Exception:
+        raise TaskModelUnavailable(kind, "unconfigured") from None
+    if not configured:
+        raise TaskModelUnavailable(kind, "unconfigured")
+
+    from deeptutor.services.config.provider_runtime import resolve_llm_runtime_config
+    from deeptutor.services.llm import config as llm_config_module
+
+    from .runtime import llm_config_from_resolved
+
+    try:
+        resolved = resolve_llm_runtime_config(staged, service_name=TASK_SERVICE)
+        config = llm_config_from_resolved(resolved)
+    except Exception:
+        raise TaskModelUnavailable(kind, "resolve_failed") from None
+    if not str(config.model or "").strip():
+        raise TaskModelUnavailable(kind, "resolve_failed")
+    # [local patch: P-060] ``llm_config_from_resolved`` predates P-050 and drops
+    # the model's real output cap. Fill it from the resolved task model without
+    # touching that shared helper (other task kinds keep today's behaviour).
+    # Compaction's generation budget is still the chat config's summary budget;
+    # this only makes the scoped config internally truthful.
+    if resolved.max_tokens:
+        config = config.model_copy({"max_tokens": resolved.max_tokens})
+
+    token = llm_config_module.set_scoped_llm_config(config)
+    try:
+        yield config
+    finally:
+        llm_config_module.reset_scoped_llm_config(token)
+
+
 __all__ = [
     "TASK_KINDS",
     "TASK_MODES",
@@ -259,7 +370,9 @@ __all__ = [
     "TASK_SERVICE",
     "TaskKind",
     "TaskKindSpec",
+    "TaskModelUnavailable",
     "catalog_for_task",
+    "strict_task_llm_scope",
     "task_kind_payload",
     "task_llm_scope",
     "task_override",

@@ -1486,6 +1486,9 @@ class _TurnExecution:
     coordination_task: asyncio.Task[None] | None = None
     lease_lost: bool = False
     shutdown_requested: bool = False
+    # [local patch: P-044] Token-delta coalescing state (see TurnLifecycle).
+    delta_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    pending_delta: dict[str, Any] | None = None
 
 
 # Compatibility for saved requests and clients using passage-based tutoring.

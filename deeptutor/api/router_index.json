@@ -1,5 +1,5 @@
 {
-  "fingerprint": "c3b938e1a6af4378a012f1f6faa1887d8c8d2b37042f8f01885deabebeef625a",
+  "fingerprint": "bb80c5e3fe8f30f7b3a975f28b3202b42c7d3217fd913a444181a7ab8c300fcc",
   "routers": {
     "deeptutor.api.routers.auth:router": [
       {
@@ -3284,6 +3284,14 @@
       {
         "path": "/{session_id}/restore",
         "name": "restore_session",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/{session_id}/compact",
+        "name": "compact_session_history",
         "kind": "http",
         "methods": [
           "POST"

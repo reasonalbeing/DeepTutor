@@ -967,6 +967,9 @@ def _network_settings_payload() -> dict[str, Any]:
     }
 
 
+# [local patch: P-021] The frontend coalesces concurrent GET /api/settings
+# reads (web/lib/settings-snapshot.ts); this endpoint's auth and grant logic is
+# unchanged, and every settled probe still triggers a fresh request.
 @router.get("")
 async def get_settings():
     user = get_current_user()

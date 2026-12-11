@@ -9,6 +9,7 @@ import hashlib
 import inspect
 import json
 import logging
+import os
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +30,30 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _SUBSCRIPTION_POLL_SECONDS = 5.0
+
+# [local patch: P-044] Token-level thinking/content deltas are coalesced before
+# they get a seq and reach the store. A long answer used to write one ~366-byte
+# ``turn_events`` row per token (~90% of that table's bytes were the repeated
+# metadata shell). Merging here keeps the persisted/broadcast seq space coarse
+# but self-consistent: replay, ``resume_turn{afterSeq}`` and the settled
+# transcript still see the identical text, just in fewer, larger segments.
+_DELTA_COALESCE_TYPES = frozenset({"thinking", "content"})
+_DELTA_COALESCE_MAX_CHARS = 2048
+_DELTA_COALESCE_MAX_SECONDS = 1.0
+_DELTA_COALESCE_ENABLED = os.environ.get("DEEPTUTOR_STREAM_COALESCE", "1").strip().lower() not in {
+    "0",
+    "false",
+    "no",
+    "off",
+}
+
+
+def _coalesce_applies(payload: dict[str, Any]) -> bool:
+    if not _DELTA_COALESCE_ENABLED:
+        return False
+    if int(payload.get("seq") or 0) > 0:
+        return False
+    return str(payload.get("type") or "") in _DELTA_COALESCE_TYPES
 
 
 class TurnLifecycle:
@@ -699,6 +724,86 @@ class TurnLifecycle:
         payload = event.to_dict()
         if self.coordinator is not None and execution.lease is not None:
             payload = await self.coordinator.publish_event(execution.turn_id, payload)
+        # [local patch: P-044] Coalesce token deltas *before* seq assignment.
+        if _coalesce_applies(payload):
+            await self._stash_delta(execution, payload)
+            # Callers keep seeing one payload per streamed token (they only read
+            # type/metadata); the merged row is what reaches the store.
+            return payload
+        await self._flush_pending_delta(execution)
+        return await self._emit_payload(execution, payload)
+
+    async def _stash_delta(self, execution: _TurnExecution, payload: dict[str, Any]) -> None:
+        """Merge a thinking/content delta into the turn's pending segment.
+
+        A segment breaks on: type/source/stage/call identity change, exceeding
+        ``_DELTA_COALESCE_MAX_CHARS``, or a gap longer than
+        ``_DELTA_COALESCE_MAX_SECONDS``. A broken segment is emitted with the
+        seq of its first token, so the stored stream stays monotonic and
+        ``resume_turn{afterSeq}`` never sees an overlap or a hole.
+        """
+        metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+        key = (
+            str(payload.get("type") or ""),
+            str(payload.get("source") or ""),
+            str(payload.get("stage") or ""),
+            str(metadata.get("call_id") or ""),
+            str(metadata.get("call_kind") or ""),
+        )
+        text = str(payload.get("content") or "")
+        stale: dict[str, Any] | None = None
+        async with execution.delta_lock:
+            pending = execution.pending_delta
+            now = time.monotonic()
+            if (
+                pending is not None
+                and pending["key"] == key
+                and len(pending["text"]) + len(text) <= _DELTA_COALESCE_MAX_CHARS
+                and now - pending["started"] <= _DELTA_COALESCE_MAX_SECONDS
+            ):
+                pending["text"] += text
+                pending["count"] += 1
+                pending["payload"]["content"] = pending["text"]
+                return
+            if pending is not None:
+                stale = pending
+            execution.pending_delta = {
+                "payload": payload,
+                "key": key,
+                "text": text,
+                "count": 1,
+                "started": now,
+            }
+        if stale is not None:
+            await self._emit_stashed(execution, stale)
+
+    async def _flush_pending_delta(self, execution: _TurnExecution) -> None:
+        async with execution.delta_lock:
+            delta = execution.pending_delta
+            execution.pending_delta = None
+        if delta is not None:
+            await self._emit_stashed(execution, delta)
+
+    async def _emit_stashed(
+        self,
+        execution: _TurnExecution,
+        delta: dict[str, Any],
+    ) -> None:
+        payload = delta["payload"]
+        if delta["count"] > 1:
+            metadata = payload.get("metadata")
+            metadata = dict(metadata) if isinstance(metadata, dict) else {}
+            metadata["stream_coalesced"] = delta["count"]
+            payload["metadata"] = metadata
+            payload["content"] = delta["text"]
+        await self._emit_payload(execution, payload)
+
+    async def _emit_payload(
+        self,
+        execution: _TurnExecution,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        is_done = str(payload.get("type") or "") == StreamEventType.DONE.value
         async with self._lock:
             current = self._executions.get(execution.turn_id, execution)
             seq = int(payload.get("seq") or 0)
@@ -715,9 +820,7 @@ class TurnLifecycle:
             if current is not execution:
                 execution.events.append(payload)
             subscribers = list(current.subscribers)
-        if event.type == StreamEventType.DONE or (
-            len(execution.events) - len(execution.persisted_events) >= 25
-        ):
+        if is_done or (len(execution.events) - len(execution.persisted_events) >= 25):
             # Never expose DONE to a process-local subscriber before the
             # complete event prefix is durable. Redis subscribers already
             # read the same canonical payload from the shared journal.
@@ -750,6 +853,9 @@ class TurnLifecycle:
 
     async def _flush_buffered_events(self, execution: _TurnExecution) -> None:
         """Persist the pending prefix, serialized with periodic and terminal writes."""
+        # [local patch: P-044] Promote any in-flight token segment first, so the
+        # crash-loss window stays bounded even when the stream goes quiet.
+        await self._flush_pending_delta(execution)
         async with execution.flush_lock:
             await self._flush_buffered_events_once(execution)
 

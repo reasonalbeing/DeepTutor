@@ -8,13 +8,13 @@ import { useModalDialog } from "@/hooks/useModalDialog";
 import {
   type MasteryTopic,
   type ModuleInit,
+  type ModuleInitSection,
   type TopicDraft,
   updateMasteryTopicMap,
 } from "@/lib/learning-api";
 
-import type { Translate } from "./format";
 import { RouteDraftEditor } from "./RouteDraftEditor";
-import { isRouteDraftValid } from "./route-draft";
+import { isRouteDraftValid, routeModulesPayload } from "./route-draft";
 
 function topicDraft(topic: MasteryTopic): TopicDraft {
   return {
@@ -32,6 +32,21 @@ function topicDraft(topic: MasteryTopic): TopicDraft {
           prerequisite_ids: point.prerequisite_ids,
           topic_source_ids: point.topic_source_ids,
         })),
+        sections: module.sections?.map(
+          (section, index): ModuleInitSection => ({
+            id: section.id,
+            name: section.name,
+            order: section.order ?? index,
+            knowledge_points: section.knowledge_points.map((point) => ({
+              id: point.id,
+              name: point.name,
+              type: point.type,
+              module_id: module.id,
+              prerequisite_ids: point.prerequisite_ids,
+              topic_source_ids: point.topic_source_ids,
+            })),
+          }),
+        ),
       }),
     ),
   };
@@ -60,7 +75,7 @@ export function EditTopicRouteDialog({
     setBusy(true);
     setError(null);
     try {
-      onSaved(await updateMasteryTopicMap(topic.path_id, draft.modules));
+      onSaved(await updateMasteryTopicMap(topic.path_id, routeModulesPayload(draft.modules)));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : t("Save failed"));
     } finally {
@@ -87,7 +102,7 @@ export function EditTopicRouteDialog({
               id="edit-route-title"
               className="mt-1 text-xl font-semibold tracking-tight"
             >
-              {t("Edit modules")}
+              {t("Edit chapters")}
             </h2>
           </div>
           <button

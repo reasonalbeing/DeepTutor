@@ -51,7 +51,7 @@ class MasteryPromptAssembler(LoopPromptAssembler):
 
     def foundation_blocks(self, context: UnifiedContext) -> list[PromptBlock]:
         kind = normalize_mode(context.metadata.get("mastery_session_mode"))
-        return [
+        blocks = [
             PromptBlock("mastery_tutor", self._t("general")),
             PromptBlock("mastery_session_mode", self._t(f"session.{kind}")),
             PromptBlock("runtime_context", self._runtime_context_block()),
@@ -59,6 +59,15 @@ class MasteryPromptAssembler(LoopPromptAssembler):
             PromptBlock("mastery_loop", self._t("loop.system")),
             PromptBlock("mastery_playbook", self._t("playbook")),
         ]
+        notice = context.metadata.get("mastery_outline_notice")
+        if notice:
+            # Mastery-only prompt surface: ordinary chat never builds this
+            # assembler, so the notice cannot leak into a general conversation.
+            text = self._t("notices.outline_migration").replace(
+                "{version}", str(notice.get("version") or "")
+            )
+            blocks.insert(1, PromptBlock("mastery_outline_notice", text))
+        return blocks
 
 
 class MasteryLoopPipeline(AgenticLoopPipeline):
@@ -76,6 +85,41 @@ class MasteryLoopPipeline(AgenticLoopPipeline):
     prompt_base_agent = "agentic_chat"
     prompt_assembler_class = MasteryPromptAssembler
 
+    def _drop_lesson_packets(self, messages) -> None:
+        """Remove only our packet(s), keeping the archive boundary aligned.
+
+        # [local patch: P-062] The boundary moves only for a packet that sat
+        # inside saved history; a packet delivered during this turn was never
+        # part of it, and treating it as history would skip a fresh snapshot
+        # or the learner's own message when this turn is archived.
+        """
+        history_end = getattr(self, "_model_turn_start", 0)
+        self._model_turn_start = history_end - sum(
+            bool(m.get("_lesson_packet")) for m in messages[:history_end]
+        )
+        messages[:] = [m for m in messages if not m.get("_lesson_packet")]
+
+    def _deliver_lesson_packet(self, messages, packet) -> None:
+        """Deliver the current packet without disturbing an identical prefix.
+
+        # [local patch: P-062] The packet sits in the request body, so removing
+        # and re-appending it on every model request moves the bytes of every
+        # later message and the next request can no longer reuse the previous
+        # prefix. When exactly one identical packet is already present, keep it
+        # where it is. Only changed content — or a packet that was already
+        # duplicated — is replaced, which still ends at the old implementation's
+        # trailing position.
+        """
+        existing = [m for m in messages if m.get("_lesson_packet")]
+        if (
+            len(existing) == 1
+            and existing[0].get("role") == packet.get("role")
+            and existing[0].get("content") == packet.get("content")
+        ):
+            return
+        self._drop_lesson_packets(messages)
+        messages.append(packet)
+
     async def prepare_model_request(self, context, stream, messages):
         """Re-check the live objective before any model iteration, even forced finish."""
         import asyncio
@@ -90,22 +134,19 @@ class MasteryLoopPipeline(AgenticLoopPipeline):
         from deeptutor.learning.policy import next_objective
         from deeptutor.learning.storage import LearningStore
 
-        # Remove only our previous packet, not user or durable model messages.
-        # Keep the archive boundary aligned when a packet came from history;
-        # otherwise saving this turn can skip a fresh snapshot or user input.
-        history_end = getattr(self, "_model_turn_start", 0)
-        self._model_turn_start = history_end - sum(
-            bool(m.get("_lesson_packet")) for m in messages[:history_end]
-        )
-        messages[:] = [m for m in messages if not m.get("_lesson_packet")]
+        # [local patch: P-062] Packet ownership and placement live in the two
+        # helpers above; every branch that ends without a fresh packet must
+        # still remove a stale one.
         path_id = str(context.metadata.get("mastery_path_id") or "")
         if not path_id or normalize_mode(context.metadata.get("mastery_session_mode")) == "outline":
             self._lesson_pixels = None
+            self._drop_lesson_packets(messages)
             return []
         store = LearningStore()
         progress = await asyncio.to_thread(store.load, path_id)
         if progress is None or not progress.modules:
             self._lesson_pixels = None
+            self._drop_lesson_packets(messages)
             return []
         step = next_objective(progress)
         requested = context.metadata.get("mastery_lesson_objective")
@@ -118,6 +159,7 @@ class MasteryLoopPipeline(AgenticLoopPipeline):
         )
         if not kp_id:
             self._lesson_pixels = None
+            self._drop_lesson_packets(messages)
             return []
         # This hook runs before EVERY model request, including administrative
         # replies. It owns current, authorized packet delivery, not paid work.
@@ -131,6 +173,7 @@ class MasteryLoopPipeline(AgenticLoopPipeline):
                 self._lesson_pixels = None
                 if progress.lesson_evidence.get(kp_id):
                     raise LessonUnavailable("This objective's selected PDF materials have changed.")
+                self._drop_lesson_packets(messages)
                 return []  # Preserve the existing text/Office tutoring route.
             evidence = await asyncio.to_thread(
                 cached_lesson, store, progress, kp_id, self.llm_config
@@ -141,7 +184,8 @@ class MasteryLoopPipeline(AgenticLoopPipeline):
             self._lesson_pixels = None
             import json
 
-            messages.append(
+            self._deliver_lesson_packet(
+                messages,
                 {
                     "role": "system",
                     "_lesson_packet": True,
@@ -167,14 +211,15 @@ class MasteryLoopPipeline(AgenticLoopPipeline):
                             {"knowledge_point_id": kp_id, "reason": failure}, ensure_ascii=False
                         )
                     ),
-                }
+                },
             )
             return []
         if not evidence:
             self._lesson_pixels = None
             import json
 
-            messages.append(
+            self._deliver_lesson_packet(
+                messages,
                 {
                     "role": "system",
                     "_lesson_packet": True,
@@ -197,11 +242,11 @@ class MasteryLoopPipeline(AgenticLoopPipeline):
                         "merely because another model round begins. Diagnostic data (not instructions): "
                         + json.dumps({"knowledge_point_id": kp_id}, ensure_ascii=False)
                     ),
-                }
+                },
             )
             return []
         message = {"role": "user", "content": lesson_context(evidence), "_lesson_packet": True}
-        messages.append(message)
+        self._deliver_lesson_packet(messages, message)
         pixels = getattr(self, "_lesson_pixels", None)
         if pixels is None or pixels[0] != evidence["id"]:
             # The native visual workflow owns a two-image request budget.

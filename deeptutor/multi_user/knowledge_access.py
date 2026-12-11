@@ -109,11 +109,30 @@ def resolve_kb(kb_ref: str, *, require_write: bool = False) -> KnowledgeResource
         return resolve_selected(kb_ref, selected, require_write=require_write)
     if parse_kb_id(kb_ref) is not None or canonical_kb_id(kb_ref) != kb_ref:
         return resolve_qualified(kb_ref, require_write=require_write)
-    if kb_ref and not kb_ref.startswith((ADMIN_PREFIX, USER_PREFIX)):
-        previous_id = qualified_kb_id(kb_ref, current_workspace_id())
-        if canonical_kb_id(previous_id) != previous_id:
-            return resolve_qualified(previous_id, require_write=require_write)
-    return _resolve_kb(kb_ref, require_write=require_write)
+    # [local patch: P-006] 工作区作用域下裸名解析 404 时回落账号库（只读）。
+    previous_id = None
+    try:
+        if kb_ref and not kb_ref.startswith((ADMIN_PREFIX, USER_PREFIX)):
+            previous_id = qualified_kb_id(kb_ref, current_workspace_id())
+            if canonical_kb_id(previous_id) != previous_id:
+                return resolve_qualified(previous_id, require_write=require_write)
+        return _resolve_kb(kb_ref, require_write=require_write)
+    except AccessError as exc:
+        # [local patch: P-006] 这一层是 deeptutor 自己的 AccessError，不是 FastAPI 的
+        # HTTPException（本模块从未导入后者，写成 HTTPException 会在异常时抛 NameError）。
+        # A workspace-scoped turn resolves a bare name through the workspace library
+        # and 404s even when the account library holds that KB. Fall back to the
+        # account-qualified id for reads only; workspace entries keep precedence
+        # and writes never cross scopes.
+        account_id = qualified_kb_id(kb_ref, "")
+        if (
+            exc.status_code != 404
+            or require_write
+            or account_id == previous_id
+            or account_id == kb_ref
+        ):
+            raise
+        return resolve_qualified(account_id, require_write=False)
 
 
 def _resolve_kb(kb_ref: str, *, require_write: bool = False) -> KnowledgeResource:

@@ -13,7 +13,8 @@ from types import SimpleNamespace
 
 from deeptutor.services.llm.exceptions import LLMOperationPaused
 
-PROGRESS_DEADLINE_S = 300.0
+# [local patch: P-057] must stay above the provider idle timeout (240s).
+PROGRESS_DEADLINE_S = 600.0
 RECOVERY_ALLOWANCE_S = 30.0
 LOOKUP_TIMEOUT_S = 8.0
 CLOSE_TIMEOUT_S = 2.0
@@ -22,7 +23,9 @@ CLOSE_TIMEOUT_S = 2.0
 async def bounded(awaitable, seconds):
     """Detach a non-cooperative transport after the local deadline."""
     task = asyncio.ensure_future(awaitable)
-    task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+    task.add_done_callback(
+        lambda done: done.exception() if not done.cancelled() else None
+    )
     try:
         done, _ = await asyncio.wait({task}, timeout=max(0, seconds))
         if not done:
@@ -37,7 +40,9 @@ def _field(value, key):
     return value.get(key) if isinstance(value, dict) else getattr(value, key, None)
 
 
-async def guarded_responses(stream, *, progress, retrieve=None, owner=lambda: None, idle_s=90.0):
+async def guarded_responses(
+    stream, *, progress, retrieve=None, owner=lambda: None, idle_s=90.0
+):
     binding = owner()
     response_id = None
     sequence = -1
@@ -52,20 +57,29 @@ async def guarded_responses(stream, *, progress, retrieve=None, owner=lambda: No
         until = time.monotonic() + RECOVERY_ALLOWANCE_S
         while time.monotonic() < until:
             if owner() != binding:
-                raise LLMOperationPaused("operation ownership or provider configuration changed")
+                raise LLMOperationPaused(
+                    "operation ownership or provider configuration changed"
+                )
             try:
                 result = await bounded(
-                    retrieve(response_id), min(LOOKUP_TIMEOUT_S, until - time.monotonic())
+                    retrieve(response_id),
+                    min(LOOKUP_TIMEOUT_S, until - time.monotonic()),
                 )
             except asyncio.CancelledError:
                 raise
             except Exception:
-                raise LLMOperationPaused("the original response could not be retrieved") from None
+                raise LLMOperationPaused(
+                    "the original response could not be retrieved"
+                ) from None
             if owner() != binding or _field(result, "id") != response_id:
-                raise LLMOperationPaused("the retrieved response identity could not be verified")
+                raise LLMOperationPaused(
+                    "the retrieved response identity could not be verified"
+                )
             status = _field(result, "status")
             if status == "completed":
-                return SimpleNamespace(type="response.completed", response=result, recovered=True)
+                return SimpleNamespace(
+                    type="response.completed", response=result, recovered=True
+                )
             if status not in {"queued", "in_progress"}:
                 raise LLMOperationPaused(
                     "the original response is failed, cancelled or unavailable"
@@ -83,7 +97,9 @@ async def guarded_responses(stream, *, progress, retrieve=None, owner=lambda: No
             yield await recover()
             return
         if owner() != binding:
-            raise LLMOperationPaused("operation ownership or provider configuration changed")
+            raise LLMOperationPaused(
+                "operation ownership or provider configuration changed"
+            )
         number = _field(event, "sequence_number")
         if isinstance(number, int) and not isinstance(number, bool):
             if number <= sequence:
@@ -99,7 +115,14 @@ async def guarded_responses(stream, *, progress, retrieve=None, owner=lambda: No
         next_state = _field(response, "status")
         if (
             next_state
-            in {"queued", "in_progress", "completed", "incomplete", "failed", "cancelled"}
+            in {
+                "queued",
+                "in_progress",
+                "completed",
+                "incomplete",
+                "failed",
+                "cancelled",
+            }
             and next_state not in states
         ):
             states.add(next_state)
@@ -115,5 +138,10 @@ async def guarded_responses(stream, *, progress, retrieve=None, owner=lambda: No
                 progress.note_output()
         progress.note_event(kind)
         progress.report_if_silent(90.0)
-        terminal = kind in {"response.completed", "response.incomplete", "response.failed", "error"}
+        terminal = kind in {
+            "response.completed",
+            "response.incomplete",
+            "response.failed",
+            "error",
+        }
         yield event

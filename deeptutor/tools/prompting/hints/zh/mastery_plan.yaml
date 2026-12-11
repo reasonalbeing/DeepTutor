@@ -1,0 +1,6 @@
+short_description: "为这条精通之路写教学计划：整门课的取向、每章怎么讲、每个知识点讲什么/讲到哪一层/怎样算会。"
+when_to_use: "大纲建好或改好之后铺一次全课计划；某个知识点没有计划条目、马上要讲它之前补一条；学习者说某部分讲得太浅/太深/范围不对时据此调整。"
+input_format: "{\"course\":{\"overview\":\"…\",\"strategy\":\"…\",\"assessment\":[\"…\"],\"completion\":\"…\"},\"modules\":[{\"module_id\":\"…\",\"strategy\":\"…\"}],\"points\":[{\"knowledge_point_id\":\"…\",\"summary\":\"…\",\"depth\":\"explain\",\"mastery_criteria\":\"…\"}]}；drop_point_ids 删除、replace=true 清空重来。"
+guideline: "条目只写一到两句，不写逐字教案；没有值得记的教学提示就留空，不要为填字段编例子或误区。计划只约束讲什么、讲多深，掌握判定仍由引擎 gate 执行；学习者当前的明确要求优先于计划。id 一律用 mastery_status 返回的精确 id。"
+note: "写操作；outline 和 study 模式可用，review 模式不可用。"
+phase: "other"

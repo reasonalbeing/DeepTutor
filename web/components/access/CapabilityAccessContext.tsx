@@ -5,13 +5,15 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
 
 import type { Capability } from "@/lib/capability-routes";
-import { apiFetch, apiUrl } from "@/lib/api";
 import { listLLMOptions } from "@/lib/llm-options";
+// [local patch: P-021] Share the settings GET with the voice autoplay probe.
+import { fetchSettingsSnapshot } from "@/lib/settings-snapshot";
 
 type CapabilityAccessValue = {
   /** True until the first access probe resolves. */
@@ -55,13 +57,12 @@ export function CapabilityAccessProvider({
   const [hasLlm, setHasLlm] = useState(true);
   const [loading, setLoading] = useState(true);
 
-  const refresh = useCallback(async () => {
+  const probe = useCallback(async (forceFresh: boolean) => {
     try {
       // The settings payload only exposes the catalog to admins, so its
       // presence is our admin signal — admins are never gated.
-      const res = await apiFetch(apiUrl("/api/settings"));
-      if (!res.ok) return;
-      const payload = (await res.json()) as { catalog?: unknown };
+      const payload = await fetchSettingsSnapshot({ forceFresh });
+      if (!payload) return;
       if (payload.catalog) {
         setIsAdmin(true);
         setHasLlm(true);
@@ -78,6 +79,21 @@ export function CapabilityAccessProvider({
     }
   }, []);
 
+  const refresh = useCallback(() => probe(false), [probe]);
+
+  // focus and visibilitychange usually fire in the same task; dedupe them so
+  // one return-to-tab costs one forced GET. The forced probe still bypasses
+  // any ordinary request that was in flight when the tab lost focus.
+  const focusProbe = useRef<Promise<void> | null>(null);
+  const reprobe = useCallback(() => {
+    if (focusProbe.current) return focusProbe.current;
+    const next = probe(true).finally(() => {
+      if (focusProbe.current === next) focusProbe.current = null;
+    });
+    focusProbe.current = next;
+    return next;
+  }, [probe]);
+
   useEffect(() => {
     void refresh();
   }, [refresh]);
@@ -86,9 +102,9 @@ export function CapabilityAccessProvider({
   // mid-session revocation (admin removed the grant while the tab was open)
   // without any polling — the next focus re-reads access and locks the UI.
   useEffect(() => {
-    const onFocus = () => void refresh();
+    const onFocus = () => void reprobe();
     const onVisible = () => {
-      if (document.visibilityState === "visible") void refresh();
+      if (document.visibilityState === "visible") void reprobe();
     };
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVisible);
@@ -96,7 +112,7 @@ export function CapabilityAccessProvider({
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [refresh]);
+  }, [reprobe]);
 
   const has = useCallback(
     (_capability: Capability): boolean => {

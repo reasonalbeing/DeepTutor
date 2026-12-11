@@ -4,6 +4,7 @@ The tutor interprets conversation evidence. This layer validates structure,
 scope and provenance; it never infers understanding or awards mastery.
 """
 
+import unicodedata
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -52,13 +53,45 @@ class TeachingUpdate(BaseModel):
         return self
 
 
+def _normalize_quote(text: str) -> str:
+    """Reduce text to comparable content, ignoring surface typography.
+
+    A faithful quote can still differ from the learner's message in punctuation,
+    full-width/half-width forms, whitespace or letter case; comparing raw
+    substrings rejected those quotes and taught the tutor to drop the update
+    instead. NFKC unifies compatibility forms, casefold handles case, and the
+    filter keeps only letters, digits and CJK characters (``isalnum`` also
+    covers non-Latin scripts), so punctuation, quotation marks and whitespace
+    cannot decide whether a quote is accepted.
+    """
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    return "".join(char for char in normalized if char.isalnum())
+
+
+def _evidence_error(learner_message: str) -> ValueError:
+    """Build an actionable rejection that tells the tutor how to retry."""
+    snippet = " ".join(learner_message.split())
+    if len(snippet) > 60:
+        snippet = snippet[:60] + "…"
+    return ValueError(
+        "evidence 必须是学习者本轮原话中的一个连续片段（只可省略标点、全半角、空白或大小写差异）。"
+        "不要为了避免报错而删掉 teaching_updates，改用更短、更贴近原话的片段重试。"
+        "(evidence must be a literal quote from the current learner message) "
+        f"本轮学习者原话开头：{snippet}"
+    )
+
+
 def parse_teaching_updates(raw: list[dict], learner_message: str) -> list[TeachingUpdate]:
     if not isinstance(raw, list) or not 1 <= len(raw) <= 6:
         raise ValueError("teaching_updates limit is 1 to 6 operations")
     updates = [TeachingUpdate.model_validate(item) for item in raw]
+    normalized_message = _normalize_quote(learner_message)
     for item in updates:
-        if item.evidence and item.evidence not in learner_message:
-            raise ValueError("evidence must be a literal quote from the current learner message")
+        if not item.evidence:
+            continue
+        normalized_evidence = _normalize_quote(item.evidence)
+        if not normalized_evidence or normalized_evidence not in normalized_message:
+            raise _evidence_error(learner_message)
     keys = [(item.kind, item.key) for item in updates]
     if len(keys) != len(set(keys)):
         raise ValueError("update each teaching key only once per batch")
@@ -93,9 +126,9 @@ def apply_teaching_updates(
         if old and old.model_dump(exclude={"session_id", "turn_id", "updated_at"}) == values:
             continue
         target[item.key] = cls(**values, session_id=session_id, turn_id=turn_id)
-    if len(preferences) > 6 or len(observations) > 12:
+    if len(preferences) > 12 or len(observations) > 12:
         raise ValueError(
-            "teaching state limit: 6 preferences and 12 observations; remove obsolete entries"
+            "teaching state limit: 12 preferences and 12 observations; remove obsolete entries"
         )
     return {
         key: value

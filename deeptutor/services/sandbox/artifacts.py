@@ -152,7 +152,10 @@ def collect_public_artifact_batch(
         except (OSError, ValueError):
             continue
         signature = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-        if changed_since is not None and changed_since.get(relative.as_posix()) == signature:
+        if (
+            changed_since is not None
+            and changed_since.get(relative.as_posix()) == signature
+        ):
             continue
         if binding is not None and content_service is not None:
             try:
@@ -175,7 +178,9 @@ def collect_public_artifact_batch(
 
             url = workspace_url("/files/outputs/" + quote(rel_posix, safe="/"))
             exposed_path = str(file_path.resolve())
-        mime_type = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
+        mime_type = (
+            mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
+        )
         artifacts.append(
             SandboxArtifact(
                 filename=file_path.name,
@@ -215,20 +220,26 @@ def render_artifacts_for_tool(
             for artifact in artifacts
         ],
         *(
-            [f"- … {total_count - len(artifacts)} more changed artifacts were not listed."]
+            [
+                f"- … {total_count - len(artifacts)} more changed artifacts were not listed."
+            ]
             if total_count is not None and total_count > len(artifacts)
             else []
         ),
         "",
+        # [local patch: P-048] spell out inline image syntax, not just "linking"
         (
             "These files are already presented. Use the exact workspace-relative path shown "
-            "above in Markdown; do not call workspace_present again for the same version and "
+            "above in Markdown; to show an image inline use `![short description](path)`. "
+            "Do not call workspace_present again for the same version and "
             "do not paste an internal download URL."
             if already_presented
             else (
                 "Call workspace_present with each exact workspace-relative path above before "
-                "linking it in Markdown. Only workspace_present makes the saved version "
-                "openable to the user. Do not paste an internal download URL."
+                "linking or displaying it in Markdown. Only workspace_present makes the saved "
+                "version openable to the user; to show an image inline use "
+                "`![short description](path)` in the same reply. Do not paste an internal "
+                "download URL."
             )
         ),
     ]

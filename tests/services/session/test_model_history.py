@@ -192,7 +192,9 @@ async def test_compaction_preserves_whole_tool_turns_and_reuses_the_old_prefix()
 
 
 @pytest.mark.asyncio
-async def test_summary_instruction_is_appended_after_original_messages_and_tools(monkeypatch):
+async def test_summary_instruction_is_appended_after_original_messages_and_tools(
+    monkeypatch, task_model_catalog
+):
     monkeypatch.setattr("deeptutor.agents.base_agent.get_agent_params", lambda _module: {})
     captured = {}
 
@@ -222,7 +224,9 @@ async def test_summary_instruction_is_appended_after_original_messages_and_tools
 
 
 @pytest.mark.asyncio
-async def test_summary_replay_projects_duplicate_images_without_losing_provider_state(monkeypatch):
+async def test_summary_replay_projects_duplicate_images_without_losing_provider_state(
+    monkeypatch, task_model_catalog
+):
     captured = {}
 
     async def stream(_self, **kwargs):

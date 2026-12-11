@@ -94,7 +94,7 @@ def test_a_strict_route_fits_when_the_material_raises_the_cap() -> None:
     assert len(modules) == 12
 
 
-def test_a_strict_region_over_the_waypoint_cap_is_rejected() -> None:
+def test_a_strict_region_no_longer_caps_its_waypoints() -> None:
     raw = [
         {
             "name": "Crowded",
@@ -104,8 +104,9 @@ def test_a_strict_region_over_the_waypoint_cap_is_rejected() -> None:
         }
     ]
 
-    with pytest.raises(TopicGenerationError, match="at most 7 waypoints"):
-        materialize_modules("topic", raw, strict=True)
+    modules = materialize_modules("topic", raw, strict=True)
+
+    assert len(modules[0].knowledge_points) == 8
 
 
 def test_a_forgiving_draft_still_reports_what_the_cap_dropped() -> None:

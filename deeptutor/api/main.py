@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from deeptutor.api.security_guard import install_security_guard
+from deeptutor.api.temp_env import ensure_usable_temp
 from deeptutor.logging import configure_logging
 from deeptutor.modules.catalog import module_enabled
 from deeptutor.services.config import (
@@ -22,6 +23,13 @@ from deeptutor.services.path_service import get_path_service
 ensure_runtime_settings_files()
 export_runtime_settings_to_env(overwrite=True)
 configure_logging()
+
+# [local patch: temp-dir-guard] Uvicorn imports this module for every launch
+# path (deeptutor start / deeptutor serve / `uvicorn deeptutor.api.main:app`),
+# so fixing the temp directory here covers all of them -- the CLI launcher never
+# goes through api.run_server.main().
+ensure_usable_temp()
+
 logger = logging.getLogger(__name__)
 
 

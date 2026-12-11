@@ -218,6 +218,22 @@ export function extractMasteryQuestion(
 }
 
 /**
+ * Shared empty collections for a conversation that carries no mastery events.
+ *
+ * [local patch: P-017] `ChatMessageList` re-runs the three collectors on every
+ * streamed delta: they are memoised on `visibleMessages`, which is rebuilt
+ * whenever `messages` changes. Returning a brand-new empty Map/Set each time
+ * changed the identity of the props passed to the memoised `AssistantMessage`
+ * rows, so a delta in the last message re-rendered the entire history. These
+ * module-level singletons keep the empty case referentially stable; real
+ * events still produce a fresh, updated collection. Read-only by convention —
+ * consumers only call get/has.
+ */
+const EMPTY_MASTERY_GRADES: Map<string, MasteryGradeResult> = new Map();
+const EMPTY_MASTERY_SKIPS: Set<string> = new Set();
+const EMPTY_MASTERY_ANSWER_REJECTIONS: Map<string, MasteryAnswerRejection> = new Map();
+
+/**
  * Every graded verdict in this conversation, by question id.
  *
  * Built across all messages rather than per message: the ruling usually lands
@@ -244,7 +260,8 @@ export function collectMasteryGrades(
       }
     }
   }
-  return grades;
+  // [local patch: P-017] stable empty singleton when nothing was graded.
+  return grades.size > 0 ? grades : EMPTY_MASTERY_GRADES;
 }
 
 /**
@@ -271,7 +288,8 @@ export function collectMasterySkips(
       if (questionId) skipped.add(questionId);
     }
   }
-  return skipped;
+  // [local patch: P-017] stable empty singleton when nothing was skipped.
+  return skipped.size > 0 ? skipped : EMPTY_MASTERY_SKIPS;
 }
 
 /** Server rejection is not a grade; it only reopens a still-pending card. */
@@ -297,5 +315,6 @@ export function collectMasteryAnswerRejections(
       });
     }
   }
-  return rejected;
+  // [local patch: P-017] stable empty singleton when nothing was rejected.
+  return rejected.size > 0 ? rejected : EMPTY_MASTERY_ANSWER_REJECTIONS;
 }

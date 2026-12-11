@@ -57,6 +57,7 @@ from deeptutor.learning.models import (
     KnowledgePoint,
     KnowledgeType,
     LearningModule,
+    LearningSection,
     PendingQuestion,
     TopicSourceKind,
 )
@@ -75,6 +76,7 @@ from deeptutor.learning.policy import (
     is_mastered,
     learning_stage,
     map_summary,
+    mastery_source,
     next_objective,
     path_display_name,
     visual_achievements,
@@ -101,8 +103,10 @@ MASTERY_TOOL_NAMES: tuple[str, ...] = (
     "mastery_skip_question",
     "mastery_repair_question",
     "mastery_defer_objective",
+    "mastery_mark_mastered",
     "mastery_assess",
     "mastery_build",
+    "mastery_plan",
     "mastery_mode",
     "mastery_profile",
     "mastery_revise",
@@ -523,6 +527,110 @@ def _no_path_result() -> ToolResult:
     )
 
 
+# [local patch: P-059] A sectioned module repeats every objective twice:
+# ``modules[].knowledge_points`` mirrors the same payload already nested under
+# ``sections[].knowledge_points``. The model reads the whole map on almost every
+# turn, so the duplicate dominated the status payload. The model-facing copy
+# below drops the flat mirror only when every one of its points is visible under
+# a *named* section; nothing else changes, and the complete original map stays
+# on ``ToolResult.metadata`` for API/dashboard/archive consumers.
+def _module_mirror_is_redundant(module: Any) -> bool:
+    """Whether a module's flat point list is fully duplicated by named sections.
+
+    The mirror may be dropped only when the two views are provably the same
+    data: every flat point is a dict with a unique non-empty string id, every
+    named section and its points are well formed, every point appears exactly
+    once in each view, and the flat payload is identical to its section copy.
+    Anything else — a malformed entry, an unhashable id, a duplicate id, a
+    conflicting payload, an implicit ``""`` section — keeps the mirror, because
+    the cost of a duplicate is bytes while the cost of a hidden objective id is
+    a wrong lesson.
+    """
+    if not isinstance(module, dict):
+        return False
+    points = module.get("knowledge_points")
+    sections = module.get("sections")
+    if not isinstance(points, list) or not points:
+        return False
+    if not isinstance(sections, list) or not sections:
+        return False
+
+    flat_by_id: dict[str, dict] = {}
+    for point in points:
+        if not isinstance(point, dict):
+            return False
+        point_id = point.get("id")
+        if not isinstance(point_id, str) or not point_id.strip():
+            # A non-string id would be unhashable or ambiguous; an empty id
+            # belongs to the implicit unsectioned bucket, not a named section.
+            return False
+        if point_id in flat_by_id:
+            # Two flat entries under one id: which payload is authoritative is
+            # unknown, so the mirror is not proven redundant.
+            return False
+        flat_by_id[point_id] = point
+
+    covered_by_id: dict[str, dict] = {}
+    for section in sections:
+        if not isinstance(section, dict):
+            return False
+        section_id = section.get("id")
+        if not isinstance(section_id, str) or not section_id.strip():
+            # The implicit unsectioned bucket is not a named section: legacy
+            # points keep the flat mirror they have always had.
+            return False
+        section_points = section.get("knowledge_points")
+        if not isinstance(section_points, list):
+            return False
+        for point in section_points:
+            if not isinstance(point, dict):
+                return False
+            point_id = point.get("id")
+            if not isinstance(point_id, str) or not point_id.strip():
+                return False
+            if point_id in covered_by_id:
+                # The same id under two sections (or twice under one) makes
+                # the section view ambiguous.
+                return False
+            covered_by_id[point_id] = point
+
+    if set(flat_by_id) != set(covered_by_id):
+        return False
+    # Byte-for-byte agreement of both views, so removing one cannot change
+    # what the model reads.
+    return all(covered_by_id[point_id] == point for point_id, point in flat_by_id.items())
+
+
+def _project_status_map_for_model(payload: Any) -> Any:
+    """Return a model-facing copy of a ``mastery_status`` payload, never mutating it.
+
+    Only the redundant flat mirror is removed, and only per module where it is
+    fully duplicated by named sections. Every other field, module and point is
+    passed through by reference, so counts, ids and ordering are untouched.
+    """
+    if not isinstance(payload, dict):
+        return payload
+    map_payload = payload.get("map")
+    if not isinstance(map_payload, dict):
+        return payload
+    modules = map_payload.get("modules")
+    if not isinstance(modules, list):
+        return payload
+    projected_modules: list[Any] = []
+    changed = False
+    for module in modules:
+        if isinstance(module, dict) and _module_mirror_is_redundant(module):
+            projected_modules.append(
+                {key: value for key, value in module.items() if key != "knowledge_points"}
+            )
+            changed = True
+        else:
+            projected_modules.append(module)
+    if not changed:
+        return payload
+    return {**payload, "map": {**map_payload, "modules": projected_modules}}
+
+
 def _load_path(service: LearningService, path_id: str) -> LearningProgress | None:
     """Read a path, or ``None`` when it does not exist yet.
 
@@ -749,7 +857,12 @@ class MasteryStatusTool(BaseTool):
     """Read current state, or refresh a current-turn runtime snapshot."""
 
     @staticmethod
-    def _working_brief(payload: dict, progress: LearningProgress, focus_id: str = "") -> dict:
+    def _working_brief(
+        payload: dict,
+        progress: LearningProgress,
+        focus_id: str = "",
+        mode: str = "study",
+    ) -> dict:
         """Project relevant state; this never alters the stored path or transcript."""
         from deeptutor.learning.policy import due_reviews
 
@@ -771,19 +884,47 @@ class MasteryStatusTool(BaseTool):
                     selected.add(prerequisite)
                     todo.append(prerequisite)
         overview = payload["map"]
-        payload["map"] = {
-            **overview,
-            "modules": [
+        filtered_modules = []
+        for module in overview["modules"]:
+            visible = [kp for kp in module["knowledge_points"] if kp["id"] in selected]
+            if not visible:
+                continue
+            visible_ids = {kp["id"] for kp in visible}
+            filtered_sections = []
+            for section in module.get("sections", []):
+                section_points = [
+                    kp for kp in section["knowledge_points"] if kp["id"] in visible_ids
+                ]
+                if not section_points:
+                    continue
+                filtered_sections.append(
+                    {
+                        **section,
+                        "knowledge_points": section_points,
+                        "mastered": sum(1 for kp in section_points if kp["status"] == "mastered"),
+                        "total": len(section_points),
+                        "status": (
+                            "complete"
+                            if all(kp["status"] == "mastered" for kp in section_points)
+                            else (
+                                "learning"
+                                if any(
+                                    kp["status"] in {"mastered", "learning"}
+                                    for kp in section_points
+                                )
+                                else "new"
+                            )
+                        ),
+                    }
+                )
+            filtered_modules.append(
                 {
                     **module,
-                    "knowledge_points": [
-                        kp for kp in module["knowledge_points"] if kp["id"] in selected
-                    ],
+                    "sections": filtered_sections,
+                    "knowledge_points": visible,
                 }
-                for module in overview["modules"]
-                if any(kp["id"] in selected for kp in module["knowledge_points"])
-            ],
-        }
+            )
+        payload["map"] = {**overview, "modules": filtered_modules}
         for key in ("learning_stages", "visual_requirements"):
             payload[key] = {kp: value for kp, value in payload[key].items() if kp in selected}
         payload["due_review_ids"] = [task.knowledge_point_id for task in reviews[:3]]
@@ -795,6 +936,18 @@ class MasteryStatusTool(BaseTool):
             "lesson or editing the outline. "
             "Current learner requests and fresh corrections override historical summaries."
         )
+        # [local patch: P-055] Expand plan entries only for the objectives this
+        # brief already touches; the rest stay abstract and cheap.
+        from deeptutor.learning.teaching_plan import plan_payload
+
+        plan_view = plan_payload(
+            progress.teaching_plan,
+            progress,
+            mode=mode,
+            point_ids=selected,
+        )
+        if plan_view is not None:
+            payload["teaching_plan"] = plan_view
         return payload
 
     def get_definition(self) -> ToolDefinition:
@@ -866,6 +1019,7 @@ class MasteryStatusTool(BaseTool):
                 },
                 meta_key="mastery_status",
             )
+        mode = normalize_mode(kwargs.get("_mastery_session_mode"))
         payload = {
             "status": "active",
             "path_revision": progress.version,
@@ -875,7 +1029,7 @@ class MasteryStatusTool(BaseTool):
             # inferring the sitting's purpose from what happens to be mounted.
             # What this conversation is doing right now. Reported so the tutor
             # reasons from the same fact its tool calls are checked against.
-            "mode": normalize_mode(kwargs.get("_mastery_session_mode")),
+            "mode": mode,
             "next": next_objective(progress).to_dict(),
             "map": map_summary(progress),
             **_profile_status(progress, include_teaching_history=include_history),
@@ -953,8 +1107,28 @@ class MasteryStatusTool(BaseTool):
                 )
             payload["pending_interaction"] = pending_interaction
         if kwargs.get("_working_brief"):
-            payload = self._working_brief(payload, progress)
-        return _json_result(payload, meta_key="mastery_status")
+            payload = self._working_brief(payload, progress, mode=mode)
+        else:
+            # [local patch: P-055] An explicit full status asks for the whole
+            # map; the plan comes back as summary + depth per objective, which
+            # is enough to choose a lesson or keep a rewrite consistent.
+            from deeptutor.learning.teaching_plan import plan_payload
+
+            plan_view = plan_payload(
+                progress.teaching_plan,
+                progress,
+                mode=mode,
+                include_all_points=True,
+            )
+            if plan_view is not None:
+                payload["teaching_plan"] = plan_view
+        # [local patch: P-059] The model gets the projected map (no redundant
+        # flat mirrors); the unmodified payload stays on metadata so API,
+        # dashboard and archive consumers still see the full outline.
+        return ToolResult(
+            content=json.dumps(_project_status_map_for_model(payload), ensure_ascii=False),
+            metadata={"mastery_status": payload},
+        )
 
 
 class MasteryNoteExplainedTool(BaseTool):
@@ -1961,6 +2135,8 @@ class MasteryGradeTool(BaseTool):
                 feedback=interaction.result.get("feedback", ""),
                 confidence=interaction.result.get("confidence"),
                 independent=interaction.result.get("independent"),
+                # [local patch: P-016] 把学习者实际看到的那道题随判分结果下发。
+                prompt=pending.prompt,
             ),
             # A graded card is not an answer to the learner. The verdict and
             # the explanation are now on it, so the model that stops here
@@ -2450,6 +2626,171 @@ class MasteryDeferObjectiveTool(BaseTool):
         return _json_result(payload, meta_key="mastery_defer_objective")
 
 
+def _flag_arg(value: Any, *, default: bool) -> bool:
+    """Read an optional boolean the model may have sent as a string.
+
+    Native tool calls usually deliver a real ``bool``, but a model that emits
+    ``"false"`` inside JSON must not clear a claim because a non-empty string is
+    truthy.
+    """
+    if value is None or value == "":
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in {"false", "0", "no", "off", "none", "null"}
+    return bool(value)
+
+
+class MasteryMarkMasteredTool(BaseTool):
+    """Record (or clear) that an objective is mastered without testing it.
+
+    The engine already distinguishes three sources of mastery: the assessed
+    gate (``system``), an outline split (``inherited``) and the learner's own
+    word (``learner``). Only the last one was missing a tool: every other way to
+    reach ``mastered`` runs the learner through a quiz or an explanation, so a
+    learner who already knows a point had no way to say so, and the tutor had no
+    legitimate way to record it.
+
+    Marking is not a dead end. The objective leaves the study frontier and takes
+    the *same* first spaced-review schedule a point that just cleared its gate
+    gets (initial state for its knowledge type, advanced once as a successful
+    retrieval), so it comes back for review on the normal rhythm instead of
+    being marked and forgotten.
+
+    Deliberately not mode-gated. Changing the map belongs to ``outline`` and
+    examining the learner belongs to ``study``/``review``; a statement about
+    what the learner already knows is true in any of them, and forcing a
+    visible mode switch to record it would make an honest sentence cost the
+    learner a UI change.
+    """
+
+    def get_definition(self) -> ToolDefinition:
+        return ToolDefinition(
+            name="mastery_mark_mastered",
+            description=(
+                "Record — or clear — that an objective is already mastered, with no "
+                "quiz and no explanation. Use it only when the learner explicitly "
+                'asks for that ("I already know this, just mark it mastered"). The '
+                "objective becomes mastered as if it had just cleared its gate: it "
+                "leaves the study frontier and enters the normal spaced-review "
+                "rotation with the same first interval and the same later review "
+                "behaviour. The record keeps the learner as the source "
+                "(mastery_source='learner') and writes no quiz or explanation "
+                "evidence. Pass mastered=false to withdraw the mark, which also "
+                "removes the review schedule it created. When the learner is "
+                "willing to be checked, prefer mastery_quiz + mastery_grade or "
+                "mastery_assess."
+            ),
+            parameters=[
+                ToolParameter(
+                    name="knowledge_point_id",
+                    type="string",
+                    description=(
+                        "Objective id from mastery_status (verbatim). Defaults to "
+                        "the current next objective."
+                    ),
+                    required=False,
+                ),
+                ToolParameter(
+                    name="mastered",
+                    type="boolean",
+                    description=(
+                        "true (default) records the claim; false withdraws it and "
+                        "returns the objective to its gate."
+                    ),
+                    required=False,
+                ),
+                ToolParameter(
+                    name="note",
+                    type="string",
+                    description="The learner's own reason, stored on the claim (optional).",
+                    required=False,
+                ),
+            ],
+        )
+
+    async def execute(self, **kwargs: Any) -> ToolResult:
+        path_id = _resolve_path_id(kwargs)
+        if not path_id:
+            return _no_path_result()
+        service = _new_service()
+        progress = _load_path(service, path_id)
+        if progress is None or not progress.modules:
+            return _no_built_path_result("mastery_mark_mastered")
+
+        kp_id = str(kwargs.get("knowledge_point_id") or "").strip()
+        if not kp_id:
+            kp_id = next_objective(progress).knowledge_point_id
+        if not kp_id:
+            return ToolResult(
+                content=(
+                    "mastery_mark_mastered needs a knowledge_point_id: this path has "
+                    "no next objective left to default to."
+                ),
+                success=False,
+            )
+        mastered = _flag_arg(kwargs.get("mastered"), default=True)
+        note = str(kwargs.get("note") or "").strip()
+        from deeptutor.learning.service import MasteryInteractionError
+
+        try:
+            progress = service.set_learner_mastery_override(
+                path_id,
+                kp_id,
+                mastered=mastered,
+                note=note,
+            )
+        except MasteryInteractionError as exc:
+            return ToolResult(content=str(exc), success=False)
+
+        kp, _module_id, _module_name = find_knowledge_point(progress, kp_id)
+        if kp is None:
+            return ToolResult(
+                content=f"Unknown objective {kp_id!r}; call mastery_status for valid ids.",
+                success=False,
+            )
+        still_mastered = is_mastered(progress, kp)
+        source = mastery_source(progress, kp)
+        state = progress.repetition_states.get(kp_id)
+        review_due_at = state.next_review_at if state is not None else None
+        if mastered:
+            instruction = (
+                "The objective is now mastered without an assessment: it left the "
+                "study frontier and entered the normal review rotation, due at "
+                "review_due_at like any point that had just cleared its gate. Tell "
+                "the learner that plainly — no test was taken, it will come back "
+                "for review on the usual schedule — then continue with next."
+            )
+        elif still_mastered:
+            instruction = (
+                "The mark is withdrawn, but this objective is still mastered on "
+                "other grounds (see mastery_source). Say which, and do not imply "
+                "its evidence or inherited mastery was removed."
+            )
+        else:
+            instruction = (
+                "The mark is withdrawn. The objective is back at its gate and its "
+                "review schedule is gone; continue from next."
+            )
+        next_step = next_objective(progress).to_dict()
+        payload = {
+            "knowledge_point_id": kp_id,
+            "path_revision": progress.version,
+            "mastered": still_mastered,
+            "mastery_source": source,
+            "review_scheduled": review_due_at is not None,
+            "review_due_at": review_due_at,
+            "override_note": (
+                progress.learner_mastery_overrides[kp_id].note
+                if kp_id in progress.learner_mastery_overrides
+                else ""
+            ),
+            "mastery": round(display_mastery(progress, kp), 3),
+            "next": next_step,
+            "instruction": instruction,
+        }
+        return _json_result(payload, meta_key="mastery_mark_mastered")
+
+
 class MasteryBuildTool(BaseTool):
     """Create / extend the skill map from objectives the tutor designed."""
 
@@ -2457,19 +2798,24 @@ class MasteryBuildTool(BaseTool):
         return ToolDefinition(
             name="mastery_build",
             description=(
-                "Create or extend the learner's mastery goal. Design modules and "
-                "their knowledge points from the learner's materials (use rag / "
-                "read_source first when materials are attached) and pass them "
-                "here, with a short path_name the learner will recognise. Each "
-                "module needs an 'objective': one sentence saying what the "
-                "learner can do once it is cleared — it is shown beside the "
-                "module and is the contract mastery_revise reshapes its "
-                "knowledge points against. Each knowledge point needs a 'type': "
-                "memory (facts), procedure (step-by-step skills), concept (ideas "
-                "to understand), or design (open-ended judgement). Use "
-                "mode='replace' to start a new outline — semantically new "
-                "objectives get fresh IDs and do not inherit previous mastery — "
-                "or 'append' to add to an existing path."
+                "Create or extend the learner's mastery goal. Design chapters, "
+                "their sections and knowledge points from the learner's materials "
+                "(use rag / read_source first when materials are attached) and pass "
+                "them here, with a short path_name the learner will recognise. Each "
+                "chapter (module) needs an 'objective': one sentence saying what the "
+                "learner can do once it is cleared — it is shown beside the chapter "
+                "and is the contract mastery_revise reshapes its knowledge points "
+                "against. Group knowledge points into 'sections' when the chapter has "
+                "natural parts; a section is organisation only and never a mastery "
+                "gate. A chapter may hold any number of sections and a section any "
+                "number of knowledge points: each point must be ONE independently "
+                "teachable and assessable unit, never several crammed together. "
+                "Legacy calls may pass 'knowledge_points' directly on the chapter. "
+                "Each knowledge point needs a 'type': memory (facts), procedure "
+                "(step-by-step skills), concept (ideas to understand), or design "
+                "(open-ended judgement). Use mode='replace' to start a new outline — "
+                "semantically new objectives get fresh IDs and do not inherit previous "
+                "mastery — or 'append' to add to an existing path."
             ),
             parameters=[
                 ToolParameter(
@@ -2488,12 +2834,72 @@ class MasteryBuildTool(BaseTool):
                             "objective": {
                                 "type": "string",
                                 "description": (
-                                    "What the learner can do once this module is "
+                                    "What the learner can do once this chapter is "
                                     "cleared, as one sentence."
                                 ),
                             },
+                            "sections": {
+                                "type": "array",
+                                "description": (
+                                    "Organisational sections for this chapter, in "
+                                    "teaching order. Any number of sections; each may "
+                                    "hold any number of knowledge points. A legacy "
+                                    "call may omit sections and pass knowledge_points "
+                                    "directly instead."
+                                ),
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "name": {"type": "string"},
+                                        "knowledge_points": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "name": {"type": "string"},
+                                                    "type": {
+                                                        "type": "string",
+                                                        "enum": sorted(_ALLOWED_KP_TYPES),
+                                                    },
+                                                    "client_ref": {
+                                                        "type": "string",
+                                                        "description": (
+                                                            "Request-local alias for this "
+                                                            "new knowledge point. Use it in "
+                                                            "prerequisite_refs."
+                                                        ),
+                                                    },
+                                                    "prerequisite_refs": {
+                                                        "type": "array",
+                                                        "items": {"type": "string"},
+                                                        "description": (
+                                                            "Required objectives. Use an "
+                                                            "existing map id or a client_ref "
+                                                            "from this call."
+                                                        ),
+                                                    },
+                                                    "topic_source_refs": {
+                                                        "type": "array",
+                                                        "items": {"type": "string"},
+                                                        "description": (
+                                                            "Non-goal source ids reported by "
+                                                            "mastery_status."
+                                                        ),
+                                                    },
+                                                },
+                                                "required": ["name"],
+                                            },
+                                        },
+                                    },
+                                    "required": ["name", "knowledge_points"],
+                                },
+                            },
                             "knowledge_points": {
                                 "type": "array",
+                                "description": (
+                                    "Legacy flat shape: points directly on the chapter. "
+                                    "Omit when passing sections."
+                                ),
                                 "items": {
                                     "type": "object",
                                     "properties": {
@@ -2529,7 +2935,7 @@ class MasteryBuildTool(BaseTool):
                                 },
                             },
                         },
-                        "required": ["name", "objective", "knowledge_points"],
+                        "required": ["name", "objective"],
                     },
                 ),
                 ToolParameter(
@@ -2605,6 +3011,245 @@ class MasteryBuildTool(BaseTool):
                 "map": map_summary(progress),
             },
             meta_key="mastery_build",
+        )
+
+
+class MasteryPlanTool(BaseTool):
+    """Write the course plan and the per-objective briefs.
+
+    [local patch: P-055] Upstream 1.7.4 only carries an outline: names, types
+    and a one-sentence chapter objective. This tool adds the missing layer —
+    what each objective covers, how deep to take it, and what counts as
+    understanding it — without touching the mastery gate. It is deliberately a
+    separate tool rather than more fields on ``mastery_build``: an outline
+    rewrite and a plan rewrite happen at different times, and a plan entry is
+    also useful for objectives that already exist.
+    """
+
+    def get_definition(self) -> ToolDefinition:
+        from deeptutor.learning.teaching_plan import DEPTHS
+
+        point_schema = {
+            "type": "object",
+            "properties": {
+                "knowledge_point_id": {
+                    "type": "string",
+                    "description": "Exact objective id from mastery_status.",
+                },
+                "summary": {
+                    "type": "string",
+                    "description": (
+                        "One or two sentences: what this objective covers and where "
+                        "its boundary is. Not a lesson script."
+                    ),
+                },
+                "depth": {
+                    "type": "string",
+                    "enum": list(DEPTHS),
+                    "description": (
+                        "How far to take it, ascending: recognize, explain, apply, "
+                        "analyze, evaluate, create. Omit to use the type default."
+                    ),
+                },
+                "mastery_criteria": {
+                    "type": "string",
+                    "description": (
+                        "One sentence: what the learner must be able to do for this "
+                        "objective to count as understood. The engine still decides."
+                    ),
+                },
+                "note": {
+                    "type": "string",
+                    "description": (
+                        "Optional teaching note, only when something is genuinely "
+                        "worth remembering (a useful angle, a likely snag). Leave "
+                        "empty rather than inventing examples or misconceptions."
+                    ),
+                },
+                "minutes": {"type": "integer", "minimum": 0, "maximum": 240},
+            },
+            "required": ["knowledge_point_id"],
+        }
+        module_schema = {
+            "type": "object",
+            "properties": {
+                "module_id": {"type": "string", "description": "Chapter id from mastery_status."},
+                "strategy": {
+                    "type": "string",
+                    "description": "One or two sentences: how this chapter is taught overall.",
+                },
+                "minutes": {"type": "integer", "minimum": 0, "maximum": 600},
+            },
+            "required": ["module_id"],
+        }
+        return ToolDefinition(
+            name="mastery_plan",
+            description=(
+                "Write or update the teaching plan for this mastery path: one "
+                "course-level brief plus a short entry per objective saying what "
+                "it covers, how deep to take it, and what counts as understanding. "
+                "Call it once after mastery_build or mastery_revise lays out the "
+                "course, and again before teaching an objective that has no entry. "
+                "Keep entries to one or two sentences; do not write lesson scripts "
+                "and do not invent examples merely to fill fields. The plan guides "
+                "what to teach — it is never a mastery gate, the engine still "
+                "decides, and a live learner request overrides it."
+            ),
+            raw_parameters={
+                "type": "object",
+                "properties": {
+                    "course": {
+                        "type": "object",
+                        "properties": {
+                            "overview": {
+                                "type": "string",
+                                "description": "What this course is and its through-line.",
+                            },
+                            "strategy": {
+                                "type": "string",
+                                "description": (
+                                    "How the course is taught overall: order, method, "
+                                    "what to establish first."
+                                ),
+                            },
+                            "assessment": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "How understanding is verified, at most six short lines.",
+                            },
+                            "completion": {
+                                "type": "string",
+                                "description": "What finishing the course means.",
+                            },
+                        },
+                    },
+                    "modules": {"type": "array", "items": module_schema},
+                    "points": {"type": "array", "items": point_schema},
+                    "drop_point_ids": {"type": "array", "items": {"type": "string"}},
+                    "replace": {
+                        "type": "boolean",
+                        "description": "Clear the previous plan first. Use only when the course itself changed.",
+                    },
+                },
+            },
+        )
+
+    async def execute(self, **kwargs: Any) -> ToolResult:
+        refusal = _wrong_mode_result("mastery_plan", kwargs)
+        if refusal is not None:
+            return refusal
+        path_id = _resolve_path_id(kwargs)
+        if not path_id:
+            return _no_path_result()
+        service = _new_service()
+        progress = _load_path(service, path_id)
+        if progress is None or not any(module.knowledge_points for module in progress.modules):
+            return _no_built_path_result("mastery_plan")
+
+        from deeptutor.learning.teaching_plan import DEPTHS, normalize_depth, normalize_point
+
+        point_types = {
+            point.id: point.type for module in progress.modules for point in module.knowledge_points
+        }
+        valid_modules = {module.id for module in progress.modules}
+        raw_points = kwargs.get("points") or []
+        raw_modules = kwargs.get("modules") or []
+        if not isinstance(raw_points, list) or not isinstance(raw_modules, list):
+            return ToolResult(
+                content="points and modules must be arrays of objects.", success=False
+            )
+
+        points: dict[str, Any] = {}
+        unknown: list[str] = []
+        invalid_depth: list[str] = []
+        for item in raw_points:
+            if not isinstance(item, dict):
+                continue
+            kp_id = str(item.get("knowledge_point_id") or item.get("knowledge_point") or "").strip()
+            if kp_id not in point_types:
+                unknown.append(kp_id or "(blank)")
+                continue
+            raw_depth = item.get("depth")
+            if raw_depth and not normalize_depth(raw_depth):
+                invalid_depth.append(str(raw_depth))
+                continue
+            if normalize_point(item, kp_type=point_types[kp_id]) is not None:
+                points[kp_id] = item
+
+        modules: dict[str, Any] = {}
+        for item in raw_modules:
+            if not isinstance(item, dict):
+                continue
+            module_id = str(item.get("module_id") or item.get("module") or "").strip()
+            if module_id not in valid_modules:
+                unknown.append(module_id or "(blank)")
+                continue
+            modules[module_id] = item
+
+        if unknown:
+            shown = ", ".join(sorted(set(unknown))[:10])
+            return ToolResult(
+                content=(
+                    "mastery_plan got ids this path does not contain: "
+                    f"{shown}. Call mastery_status and use its exact ids and current "
+                    "path_revision; the outline may have been revised."
+                ),
+                success=False,
+            )
+        if invalid_depth:
+            return ToolResult(
+                content=(
+                    "depth must be one of "
+                    + ", ".join(DEPTHS)
+                    + f". Invalid: {', '.join(sorted(set(invalid_depth))[:5])}."
+                ),
+                success=False,
+            )
+
+        course = kwargs.get("course")
+        drop_points = kwargs.get("drop_point_ids") or []
+        replace = kwargs.get("replace") is True
+        if not isinstance(course, dict):
+            course = None
+        if not points and not modules and not course and not drop_points and not replace:
+            return ToolResult(
+                content=(
+                    "mastery_plan needs a course brief, at least one point entry, or "
+                    "replace=true. Omit fields you have nothing to say about."
+                ),
+                success=False,
+            )
+
+        from deeptutor.learning.storage import LearningStoreError
+
+        try:
+            progress, plan = service.set_teaching_plan(
+                path_id,
+                course=course,
+                modules=modules,
+                points=points,
+                drop_points=drop_points,
+                replace=replace,
+                event_type="teaching_plan.planned",
+                session_id=_resolve_session_id(kwargs),
+                turn_id=_resolve_turn_id(kwargs),
+            )
+        except (LearningStoreError, KeyError) as exc:
+            return ToolResult(content=str(exc), success=False)
+        return _json_result(
+            {
+                "status": "planned",
+                "path_revision": progress.version,
+                "points_updated": len(points),
+                "modules_updated": len(modules),
+                "points_planned": len(plan.points) if plan is not None else 0,
+                "modules_planned": len(plan.modules) if plan is not None else 0,
+                "course_planned": bool(
+                    plan is not None
+                    and (plan.overview or plan.strategy or plan.assessment or plan.completion)
+                ),
+            },
+            meta_key="mastery_plan",
         )
 
 
@@ -2798,7 +3443,7 @@ class MasteryProfileTool(BaseTool):
                         "results require learner_report evidence and strategy. Evidence is a "
                         "literal quote from the current learner message, never silence "
                         "or your own explanation. Upsert supplies the whole entry; remove "
-                        "supplies only kind/op/key. Limits: 6 preferences, 12 observations."
+                        "supplies only kind/op/key. Limits: 12 preferences, 12 observations."
                     ),
                     items=TeachingUpdate.model_json_schema(),
                 ),
@@ -2939,6 +3584,10 @@ class MasteryReviseTool(BaseTool):
                 "knowledge_point_id": {"type": "string"},
                 "name": {"type": "string"},
                 "type": {"type": "string", "enum": sorted(_ALLOWED_KP_TYPES)},
+                "section_id": {
+                    "type": "string",
+                    "description": ("Move to this section; omit to keep the current one."),
+                },
                 "prerequisite_ids": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -2957,6 +3606,13 @@ class MasteryReviseTool(BaseTool):
             "properties": {
                 "name": {"type": "string"},
                 "type": {"type": "string", "enum": sorted(_ALLOWED_KP_TYPES)},
+                "section_id": {
+                    "type": "string",
+                    "description": (
+                        "Section to place it in. Omit to use the chapter's first "
+                        "section (or keep a legacy chapter unsectioned)."
+                    ),
+                },
                 "prerequisite_ids": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -2968,34 +3624,46 @@ class MasteryReviseTool(BaseTool):
             },
             "required": ["name"],
         }
+        section_item = {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        }
         return ToolDefinition(
             name="mastery_revise",
             description=(
-                "Reshape the knowledge points inside ONE module of the current "
-                "mastery goal, keeping the module's objective unchanged. Use it "
-                "when the learner objects to specific knowledge points — too "
-                "easy, too advanced, badly worded, not what they meant, or "
-                "something missing. Every revision must still serve the "
-                "module's stated objective (read it from mastery_status); when "
-                "the learner wants something the objective does not cover, say "
-                "so and offer mastery_build instead of quietly widening the "
-                "module. Rewriting a knowledge point resets its progress; a "
-                "knowledge point the learner has already mastered cannot be "
+                "Reshape the sections and knowledge points inside ONE chapter "
+                "(module) of the current mastery goal, keeping the chapter's "
+                "objective unchanged. Use it when the learner objects to specific "
+                "knowledge points — too easy, too advanced, badly worded, not what "
+                "they meant, or something missing — or when the section grouping "
+                "itself is wrong. Every revision must still serve the chapter's "
+                "stated objective (read it from mastery_status); when the learner "
+                "wants something the objective does not cover, say so and offer "
+                "mastery_build instead of quietly widening the chapter. A chapter "
+                "may hold any number of sections and a section any number of "
+                "knowledge points; a point must remain one independently teachable "
+                "and assessable unit. Sections add/rename/remove through "
+                "add_sections / rewrite_sections / remove_sections; removing a "
+                "section that still holds points is refused until those points are "
+                "moved or removed. Rewriting a knowledge point resets its progress; "
+                "a knowledge point the learner has already mastered cannot be "
                 "rewritten or removed. When one coordinated adjustment touches "
-                "SEVERAL modules, pass them together as modules=[{module_id, "
-                "rewrite, add, remove}, ...] in ONE call — they are applied, "
-                "validated and reported as a single atomic revision, instead "
-                "of one full-outline round per module. For coordinated outline "
-                "edits, action=preview returns the exact proposed state changes "
-                "without saving. Review them, then use action=commit with only "
-                "that preview_id in a later model round. Omit action for the "
-                "existing immediate content revision behavior. To change the "
-                "displayed module sequence, use action=preview with module_order "
-                "containing every existing module ID exactly once; content edits "
-                "are optional. Reordering preserves objective IDs and evidence; "
-                "it does not abandon an unanswered question or change the active "
-                "objective. Never report an order change from a content-only edit "
-                "or from an uncommitted preview."
+                "SEVERAL chapters, pass them together as modules=[{module_id, "
+                "rewrite, add, remove, add_sections, rewrite_sections, "
+                "remove_sections}, ...] in ONE call — they are applied, validated "
+                "and reported as a single atomic revision, instead of one "
+                "full-outline round per chapter. For coordinated outline edits, "
+                "action=preview returns the exact proposed state changes without "
+                "saving. Review them, then use action=commit with only that "
+                "preview_id in a later model round. Omit action for the existing "
+                "immediate content revision behavior. To change the displayed "
+                "chapter sequence, use action=preview with module_order containing "
+                "every existing module ID exactly once; content edits are optional. "
+                "Reordering preserves objective IDs and evidence; it does not "
+                "abandon an unanswered question or change the active objective. "
+                "Never report an order change from a content-only edit or from an "
+                "uncommitted preview."
             ),
             parameters=[
                 ToolParameter(
@@ -3066,12 +3734,50 @@ class MasteryReviseTool(BaseTool):
                     items={"type": "string"},
                 ),
                 ToolParameter(
+                    name="add_sections",
+                    type="array",
+                    description=(
+                        "Sections to append to this chapter: each {name}. Any number "
+                        "is allowed; sections are organisation, not gates."
+                    ),
+                    required=False,
+                    nullable=True,
+                    items=section_item,
+                ),
+                ToolParameter(
+                    name="rewrite_sections",
+                    type="array",
+                    description="Sections to rename: each {section_id, name}.",
+                    required=False,
+                    nullable=True,
+                    items={
+                        "type": "object",
+                        "properties": {
+                            "section_id": {"type": "string"},
+                            "name": {"type": "string"},
+                        },
+                        "required": ["section_id", "name"],
+                    },
+                ),
+                ToolParameter(
+                    name="remove_sections",
+                    type="array",
+                    description=(
+                        "Section ids to drop. Refused while any knowledge point still "
+                        "belongs to them; move or remove those points first."
+                    ),
+                    required=False,
+                    nullable=True,
+                    items={"type": "string"},
+                ),
+                ToolParameter(
                     name="modules",
                     type="array",
                     description=(
                         "Coordinated revisions for several modules, applied "
                         "together in one atomic revision: each entry "
-                        "{module_id, rewrite, add, remove} with the same item "
+                        "{module_id, rewrite, add, remove, add_sections, "
+                        "rewrite_sections, remove_sections} with the same item "
                         "shapes as the single-module parameters. Use this "
                         "instead of one mastery_revise call per module when "
                         "the learner's request spans multiple modules."
@@ -3088,6 +3794,25 @@ class MasteryReviseTool(BaseTool):
                             },
                             "add": {"type": "array", "items": add_items},
                             "remove": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "add_sections": {
+                                "type": "array",
+                                "items": section_item,
+                            },
+                            "rewrite_sections": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "section_id": {"type": "string"},
+                                        "name": {"type": "string"},
+                                    },
+                                    "required": ["section_id", "name"],
+                                },
+                            },
+                            "remove_sections": {
                                 "type": "array",
                                 "items": {"type": "string"},
                             },
@@ -3120,7 +3845,17 @@ class MasteryReviseTool(BaseTool):
         if action == "commit":
             if any(
                 kwargs.get(key) is not None
-                for key in ("module_id", "modules", "rewrite", "add", "remove", "module_order")
+                for key in (
+                    "module_id",
+                    "modules",
+                    "rewrite",
+                    "add",
+                    "remove",
+                    "module_order",
+                    "add_sections",
+                    "rewrite_sections",
+                    "remove_sections",
+                )
             ):
                 return ToolResult(
                     content="Commit takes only preview_id; omit all revision edits.", success=False
@@ -3157,7 +3892,16 @@ class MasteryReviseTool(BaseTool):
         specs: dict[str, dict[str, Any]] = {}
         if module_order is None or any(
             kwargs.get(key) is not None
-            for key in ("module_id", "modules", "rewrite", "add", "remove")
+            for key in (
+                "module_id",
+                "modules",
+                "rewrite",
+                "add",
+                "remove",
+                "add_sections",
+                "rewrite_sections",
+                "remove_sections",
+            )
         ):
             specs, spec_error = _revise_specs(kwargs)
             if spec_error is not None:
@@ -3168,9 +3912,13 @@ class MasteryReviseTool(BaseTool):
             return _no_built_path_result("mastery_revise")
 
         try:
-            applied, targets, revised_by_module, resets_by_module = _plan_module_revision(
-                progress, specs, module_order=module_order
-            )
+            (
+                applied,
+                targets,
+                revised_by_module,
+                sections_by_module,
+                resets_by_module,
+            ) = _plan_module_revision(progress, specs, module_order=module_order)
         except (ValueError, TypeError) as exc:
             return ToolResult(content=str(exc), success=False)
         if action == "preview":
@@ -3205,18 +3953,27 @@ class MasteryReviseTool(BaseTool):
         except ObjectiveRelationError as exc:
             return ToolResult(content=str(exc), success=False)
 
-        def _module_report(module: LearningModule, points: list[KnowledgePoint]) -> dict[str, Any]:
+        def _module_report(
+            module: LearningModule,
+            points: list[KnowledgePoint],
+            sections: list[LearningSection],
+        ) -> dict[str, Any]:
             return {
                 "module_id": module.id,
                 "module_name": module.name,
                 # Echoed so the tutor reports the revision against the promise
                 # it was allowed to keep, not against its own recollection.
                 "module_objective": module.objective,
+                "sections": [
+                    {"id": section.id, "name": section.name, "order": section.order}
+                    for section in sections
+                ],
                 "knowledge_points": [
                     {
                         "id": kp.id,
                         "name": kp.name,
                         "type": kp.type.value,
+                        "section_id": kp.section_id,
                         "prerequisite_ids": kp.prerequisite_ids,
                         "topic_source_ids": kp.topic_source_ids,
                     }
@@ -3230,7 +3987,11 @@ class MasteryReviseTool(BaseTool):
                 {
                     "status": "revised",
                     "path_revision": progress.version,
-                    **_module_report(target, revised_by_module[target.id]),
+                    **_module_report(
+                        target,
+                        revised_by_module[target.id],
+                        sections_by_module[target.id],
+                    ),
                     "progress_reset": resets_by_module[target.id],
                     "map": map_summary(progress),
                 },
@@ -3243,7 +4004,11 @@ class MasteryReviseTool(BaseTool):
                 "status": "revised",
                 "path_revision": progress.version,
                 "modules": [
-                    _module_report(target, revised_by_module[target.id])
+                    _module_report(
+                        target,
+                        revised_by_module[target.id],
+                        sections_by_module[target.id],
+                    )
                     | {"progress_reset": resets_by_module[target.id]}
                     for target in targets
                 ],
@@ -3408,6 +4173,7 @@ class MasteryLeaveTool(BaseTool):
 _KP_NAME_KEYS = ("name", "title", "label", "objective", "topic", "description", "id")
 _MODULE_NAME_KEYS = ("name", "title", "label", "module", "id")
 _KP_LIST_KEYS = ("knowledge_points", "objectives", "points", "items")
+_SECTION_NAME_KEYS = ("name", "title", "label", "section")
 #: Where a module's one-sentence purpose may arrive. ``objective`` is what the
 #: schema asks for; the rest are the substitutions models actually make. Kept
 #: in the same spirit as ``_MODULE_NAME_KEYS`` — read the meaning, not the key.
@@ -3467,18 +4233,41 @@ def _raw_knowledge_points(raw: dict[str, Any]) -> list[Any] | None:
     return None
 
 
+def _raw_sections(raw: dict[str, Any]) -> list[tuple[str, list[Any]]] | None:
+    """Sections declared by *raw*, or ``None`` for a flat legacy module.
+
+    Section headings are organisation only, so a section that carries no
+    knowledge point is dropped instead of rendering an empty heading.
+    """
+    raw_sections = raw.get("sections")
+    if not isinstance(raw_sections, list) or not raw_sections:
+        return None
+    sections: list[tuple[str, list[Any]]] = []
+    for index, raw_section in enumerate(raw_sections):
+        if not isinstance(raw_section, dict):
+            continue
+        name = _display_name(raw_section, _SECTION_NAME_KEYS) or f"Section {index + 1}"
+        kps = _raw_knowledge_points(raw_section) or []
+        sections.append((name, kps))
+    return sections
+
+
 def _normalized_module_tree(
     raw_modules: Any, fallback_module_name: str
-) -> list[tuple[str, str, list[Any]]]:
-    """Reduce whatever the model emitted to ``[(name, objective, knowledge points)]``.
+) -> list[tuple[str, str, list[tuple[str | None, list[Any]]]]]:
+    """Reduce whatever the model emitted to chapters, sections and points.
 
-    The tool schema asks for ``[{name, knowledge_points: [{name, type}]}]``, but
-    DeepTutor runs on whatever model the learner brings, and smaller ones
-    routinely answer with ``objectives`` instead of ``modules``, ``title``
-    instead of ``name``, bare strings instead of knowledge-point objects, or a
-    flat objective list with no module layer at all (#1019). Every one of those
-    used to be dropped silently, leaving an empty path and no error the learner
-    could see. Read the meaning instead of rejecting the shape.
+    The tool schema asks for ``[{name, sections: [{name, knowledge_points:
+    [{name, type}]}]}]``. DeepTutor runs on whatever model the learner brings,
+    and smaller ones routinely answer with a legacy flat ``knowledge_points``
+    list, ``objectives`` instead of ``modules``, ``title`` instead of ``name``,
+    bare strings instead of knowledge-point objects, or a flat objective list
+    with no module layer at all (#1019). Every one of those used to be dropped
+    silently, leaving an empty path and no error the learner could see. Read the
+    meaning instead of rejecting the shape.
+
+    The returned groups are ``[(section name or None, knowledge points)]``;
+    ``None`` is the legacy unsectioned shape.
     """
     if isinstance(raw_modules, dict):
         for key in ("modules", *_KP_LIST_KEYS):
@@ -3489,12 +4278,31 @@ def _normalized_module_tree(
     if not isinstance(raw_modules, list):
         return []
 
-    entries: list[tuple[str, str, list[Any]]] = []
+    entries: list[tuple[str, str, list[tuple[str | None, list[Any]]]]] = []
     flat: list[Any] = []
     for raw in raw_modules:
-        nested = _raw_knowledge_points(raw) if isinstance(raw, dict) else None
+        if not isinstance(raw, dict):
+            flat.append(raw)
+            continue
+        sections = _raw_sections(raw)
+        if sections is not None:
+            entries.append(
+                (
+                    _display_name(raw, _MODULE_NAME_KEYS),
+                    _module_objective(raw),
+                    sections,
+                )
+            )
+            continue
+        nested = _raw_knowledge_points(raw)
         if nested:
-            entries.append((_display_name(raw, _MODULE_NAME_KEYS), _module_objective(raw), nested))
+            entries.append(
+                (
+                    _display_name(raw, _MODULE_NAME_KEYS),
+                    _module_objective(raw),
+                    [(None, nested)],
+                )
+            )
         elif nested is None:
             # No knowledge-point list at all: the model flattened the tree and
             # this entry is itself an objective.
@@ -3502,14 +4310,8 @@ def _normalized_module_tree(
     if flat:
         # A flattened tree states no module purpose — there was no module layer
         # to state it on.
-        entries.append((fallback_module_name, "", flat))
+        entries.append((fallback_module_name, "", [(None, flat)]))
     return entries
-
-
-#: Waypoints one module may hold, matching
-#: ``topic_generation._MAX_OBJECTIVES_PER_MODULE``. A module the tutor keeps
-#: adding to stops being a module.
-_MAX_POINTS_PER_MODULE = 7
 
 
 def _revised_point_id(module_id: str, taken: set[str]) -> str:
@@ -3523,6 +4325,17 @@ def _revised_point_id(module_id: str, taken: set[str]) -> str:
     index = 0
     while True:
         candidate = f"{module_id}_kp{index}"
+        if candidate not in taken:
+            taken.add(candidate)
+            return candidate
+        index += 1
+
+
+def _revised_section_id(module_id: str, taken: set[str]) -> str:
+    """A section id not already used in this module's section list."""
+    index = 0
+    while True:
+        candidate = f"{module_id}_s{index}"
         if candidate not in taken:
             taken.add(candidate)
             return candidate
@@ -3565,10 +4378,11 @@ def _plan_module_revision(
 
     taken = {kp.id for m in progress.modules for kp in m.knowledge_points}
     revised_by_module: dict[str, list[KnowledgePoint]] = {}
+    sections_by_module: dict[str, list[LearningSection]] = {}
     resets_by_module: dict[str, list[str]] = {}
     rewrite_ids: dict[str, str] = {}
     for target in targets:
-        revised, error, resets, rewrites = _revise_points(
+        revised, sections, error, resets, rewrites = _revise_points(
             progress, target, specs[target.id], taken=taken
         )
         if error:
@@ -3576,11 +4390,18 @@ def _plan_module_revision(
             # edit must not half-apply because its third module was bad.
             raise ValueError(error)
         revised_by_module[target.id] = revised
+        sections_by_module[target.id] = sections
         resets_by_module[target.id] = resets
         rewrite_ids.update(rewrites)
 
     applied = [
-        module.model_copy(deep=True, update={"knowledge_points": revised_by_module[module.id]})
+        module.model_copy(
+            deep=True,
+            update={
+                "knowledge_points": revised_by_module[module.id],
+                "sections": sections_by_module[module.id],
+            },
+        )
         if module.id in revised_by_module
         else module.model_copy(deep=True)
         for module in sorted(progress.modules, key=lambda m: m.order)
@@ -3592,7 +4413,12 @@ def _plan_module_revision(
         from deeptutor.learning.outline_revision import reorder_modules
 
         applied = reorder_modules(applied, module_order)
-    return applied, targets, revised_by_module, resets_by_module
+    # A rewritten or removed point cannot keep an inheritance record for an id
+    # that is no longer on the outline. Dropping it here makes the preview show
+    # the release and refuses to leave a dangling authority behind.
+    for retired_id in set(removals) | set(rewrite_ids):
+        progress.inherited_mastery.pop(retired_id, None)
+    return applied, targets, revised_by_module, sections_by_module, resets_by_module
 
 
 def _omitting_idle_placeholders(kwargs: dict[str, Any], *, commit: bool) -> dict[str, Any]:
@@ -3610,7 +4436,17 @@ def _omitting_idle_placeholders(kwargs: dict[str, Any], *, commit: bool) -> dict
     cleaned = dict(kwargs)
     # None of the revision arguments has a meaningful falsy value, so falsy is
     # placeholder whatever shape it arrives in (0, "", [], False).
-    for key in ("module_order", "module_id", "modules", "rewrite", "add", "remove"):
+    for key in (
+        "module_order",
+        "module_id",
+        "modules",
+        "rewrite",
+        "add",
+        "remove",
+        "add_sections",
+        "rewrite_sections",
+        "remove_sections",
+    ):
         if not cleaned.get(key):
             cleaned.pop(key, None)
     if not commit and not cleaned.get("preview_id"):
@@ -3650,11 +4486,32 @@ def _revise_specs(kwargs: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], st
                     f"Module {module_id!r} appears twice in modules. Merge its "
                     "rewrite / add / remove changes into one entry."
                 )
-            spec = {key: raw.get(key) for key in ("rewrite", "add", "remove")}
-            if not any(spec.get(key) for key in ("rewrite", "add", "remove")):
+            spec = {
+                key: raw.get(key)
+                for key in (
+                    "rewrite",
+                    "add",
+                    "remove",
+                    "add_sections",
+                    "rewrite_sections",
+                    "remove_sections",
+                )
+            }
+            if not any(
+                spec.get(key)
+                for key in (
+                    "rewrite",
+                    "add",
+                    "remove",
+                    "add_sections",
+                    "rewrite_sections",
+                    "remove_sections",
+                )
+            ):
                 return {}, (
                     f"The modules entry for {module_id!r} needs at least one of "
-                    "rewrite, add or remove."
+                    "rewrite, add, remove, add_sections, rewrite_sections or "
+                    "remove_sections."
                 )
             specs[module_id] = spec
         return specs, None
@@ -3663,10 +4520,50 @@ def _revise_specs(kwargs: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], st
             "mastery_revise needs a module_id (one module) or a modules list "
             "(several) saying what to revise."
         )
-    has_changes = any(kwargs.get(key) for key in ("rewrite", "add", "remove"))
+    has_changes = any(
+        kwargs.get(key)
+        for key in (
+            "rewrite",
+            "add",
+            "remove",
+            "add_sections",
+            "rewrite_sections",
+            "remove_sections",
+        )
+    )
     if not has_changes:
-        return {}, "mastery_revise needs at least one of rewrite, add or remove."
-    return {single_id: {key: kwargs.get(key) for key in ("rewrite", "add", "remove")}}, None
+        return {}, (
+            "mastery_revise needs at least one of rewrite, add, remove, "
+            "add_sections, rewrite_sections or remove_sections."
+        )
+    return {
+        single_id: {
+            key: kwargs.get(key)
+            for key in (
+                "rewrite",
+                "add",
+                "remove",
+                "add_sections",
+                "rewrite_sections",
+                "remove_sections",
+            )
+        }
+    }, None
+
+
+def _has_owned_mastery(progress: LearningProgress, kp: KnowledgePoint) -> bool:
+    """Whether *kp* holds mastery that a rewrite or removal would genuinely erase.
+
+    A single wrong attempt is practice, not proof: the upstream behaviour lets a
+    learner rewrite an unmastered point, and the revision resets that point's
+    progress. Only mastery the point actually reached blocks the edit. Inherited
+    mastery counts here — to retire a split child, release it explicitly first.
+    """
+    if is_mastered(progress, kp):
+        return True
+    if progress.qualitative_mastery.get(kp.id, False):
+        return True
+    return progress.mastery_levels.get(kp.id, 0.0) >= gate_threshold(kp.type)
 
 
 def _revise_points(
@@ -3674,17 +4571,21 @@ def _revise_points(
     module: LearningModule,
     spec: dict[str, Any],
     taken: set[str] | None = None,
-) -> tuple[list[KnowledgePoint], str | None, list[str], dict[str, str]]:
-    """Apply one module's rewrite / add / remove instructions.
+) -> tuple[list[KnowledgePoint], list[LearningSection], str | None, list[str], dict[str, str]]:
+    """Apply one module's section and knowledge-point instructions.
 
-    Returns ``(points, error, reset_names, rewrite_ids)``. ``error`` is a sentence for the
-    model — every rejection says what was wrong *and* what to do instead,
-    because a tool that only says "no" is one the model retries verbatim.
-    ``reset_names`` are the knowledge points whose progress this revision
-    clears, so the tutor can tell the learner before they notice it themselves.
+    Returns ``(points, sections, error, reset_names, rewrite_ids)``. ``error`` is
+    a sentence for the model — every rejection says what was wrong *and* what to
+    do instead, because a tool that only says "no" is one the model retries
+    verbatim. ``reset_names`` are the knowledge points whose progress this
+    revision clears, so the tutor can tell the learner before they notice it.
     ``taken`` is the id space new points are minted into; a coordinated
-    multi-module revision passes one shared set so fresh ids stay unique
-    across the whole batch.
+    multi-module revision passes one shared set so fresh ids stay unique across
+    the whole batch.
+
+    Section counts are unbounded. What a section never is, is a gate: removing
+    one is refused while it still holds points, so a learner cannot lose a
+    mastered point through a heading edit.
     """
     rewrites: dict[str, dict[str, Any]] = {}
     for raw in spec.get("rewrite") or []:
@@ -3695,10 +4596,26 @@ def _revise_points(
             rewrites[kp_id] = raw
     removals = {str(raw).strip() for raw in (spec.get("remove") or []) if str(raw or "").strip()}
     additions = [raw for raw in (spec.get("add") or []) if isinstance(raw, (dict, str))]
-    if not rewrites and not removals and not additions:
+    add_sections = [raw for raw in (spec.get("add_sections") or []) if isinstance(raw, (dict, str))]
+    rewrite_sections = [
+        raw for raw in (spec.get("rewrite_sections") or []) if isinstance(raw, dict)
+    ]
+    remove_sections = {
+        str(raw).strip() for raw in (spec.get("remove_sections") or []) if str(raw or "").strip()
+    }
+    if (
+        not rewrites
+        and not removals
+        and not additions
+        and not add_sections
+        and not rewrite_sections
+        and not remove_sections
+    ):
         return (
             [],
-            "mastery_revise needs at least one of rewrite, add or remove.",
+            [],
+            "mastery_revise needs at least one of rewrite, add, remove, "
+            "add_sections, rewrite_sections or remove_sections.",
             [],
             {},
         )
@@ -3709,6 +4626,7 @@ def _revise_points(
         listed = ", ".join(f"{kp.id!r} ({kp.name})" for kp in module.knowledge_points)
         return (
             [],
+            [],
             f"Module {module.id!r} has no knowledge point {unknown[0]!r}. Its "
             f"knowledge points are: {listed}.",
             [],
@@ -3718,10 +4636,11 @@ def _revise_points(
     protected = sorted(
         kp.name
         for kp in module.knowledge_points
-        if kp.id in (set(rewrites) | removals) and is_mastered(progress, kp)
+        if kp.id in (set(rewrites) | removals) and _has_owned_mastery(progress, kp)
     )
     if protected:
         return (
+            [],
             [],
             f"{protected[0]!r} is already mastered, so it cannot be rewritten or "
             "removed — that would erase proof the learner has earned. Leave it "
@@ -3732,6 +4651,58 @@ def _revise_points(
 
     if taken is None:
         taken = {kp.id for m in progress.modules for kp in m.knowledge_points}
+    sections = [section.model_copy(deep=True) for section in module.sections]
+    taken_sections = {section.id for m in progress.modules for section in m.sections}
+
+    for raw in add_sections:
+        name = _display_name(raw, _SECTION_NAME_KEYS)
+        if len(name) < 1:
+            continue
+        sections.append(
+            LearningSection(
+                id=_revised_section_id(module.id, taken_sections),
+                name=name,
+                order=len(sections),
+            )
+        )
+
+    section_by_id = {section.id: section for section in sections}
+    for raw in rewrite_sections:
+        section_id = str(raw.get("section_id") or "").strip()
+        name = _display_name(raw, _SECTION_NAME_KEYS)
+        if not section_id or section_id not in section_by_id:
+            listed = ", ".join(f"{section.id!r} ({section.name})" for section in sections)
+            return (
+                [],
+                [],
+                f"Module {module.name!r} has no section {section_id!r}. Its "
+                f"sections are: {listed or '(none)'}.",
+                [],
+                {},
+            )
+        if len(name) < 1:
+            return (
+                [],
+                [],
+                f"The rewrite for section {section_by_id[section_id].name!r} needs a 'name'.",
+                [],
+                {},
+            )
+        section_by_id[section_id].name = name
+
+    def resolve_section(raw: Any, *, default: str = "") -> tuple[str | None, str | None]:
+        if not isinstance(raw, dict) or "section_id" not in raw:
+            return default, None
+        target = str(raw.get("section_id") or "").strip()
+        if target and target not in section_by_id:
+            listed = ", ".join(f"{section.id!r} ({section.name})" for section in sections)
+            return None, (
+                f"Unknown section {target!r} in module {module.name!r}. Its "
+                f"sections are: {listed or '(none)'}. Add the section first or "
+                "omit section_id to keep the current one."
+            )
+        return target, None
+
     points: list[KnowledgePoint] = []
     reset_names: list[str] = []
     rewrite_ids: dict[str, str] = {}
@@ -3752,10 +4723,14 @@ def _revise_points(
         if len(name) < 2:
             return (
                 [],
+                [],
                 f"The rewrite for {kp.name!r} needs a 'name' of at least two characters.",
                 [],
                 {},
             )
+        section_id, section_error = resolve_section(raw, default=kp.section_id)
+        if section_error:
+            return [], [], section_error, [], {}
         # An unrecognised type keeps the current one: a targeted edit that
         # silently retyped a waypoint would change which gate it has to clear.
         kp_type = str(raw.get("type") or "").strip().lower()
@@ -3766,6 +4741,7 @@ def _revise_points(
                 name=name,
                 type=resolved,
                 module_id=module.id,
+                section_id=section_id,
                 prerequisite_ids=relation_values(raw, "prerequisite_ids", kp.prerequisite_ids),
                 topic_source_ids=relation_values(raw, "topic_source_ids", kp.topic_source_ids),
                 required_visual_tasks=raw.get("required_visual_tasks", kp.required_visual_tasks),
@@ -3774,6 +4750,7 @@ def _revise_points(
         rewrite_ids[kp.id] = points[-1].id
         reset_names.append(kp.name)
 
+    default_section = sections[0].id if sections else ""
     for raw in additions:
         name = _display_name(raw, _KP_NAME_KEYS)
         if len(name) < 2:
@@ -3783,12 +4760,16 @@ def _revise_points(
             kp_type = str(raw.get("type") or "concept").strip().lower()
             if kp_type not in _ALLOWED_KP_TYPES:
                 kp_type = "concept"
+        section_id, section_error = resolve_section(raw, default=default_section)
+        if section_error:
+            return [], [], section_error, [], {}
         points.append(
             KnowledgePoint(
                 id=_revised_point_id(module.id, taken),
                 name=name,
                 type=KnowledgeType(kp_type),
                 module_id=module.id,
+                section_id=section_id,
                 prerequisite_ids=(
                     normalize_refs(raw.get("prerequisite_ids"), label="prerequisite")
                     if isinstance(raw, dict)
@@ -3805,8 +4786,35 @@ def _revise_points(
             )
         )
 
+    if remove_sections:
+        known_sections = {section.id for section in sections}
+        missing_sections = sorted(remove_sections - known_sections)
+        if missing_sections:
+            return (
+                [],
+                [],
+                f"Module {module.name!r} has no section {missing_sections[0]!r}.",
+                [],
+                {},
+            )
+        holders = [kp.name for kp in points if kp.section_id in remove_sections]
+        if holders:
+            return (
+                [],
+                [],
+                f"Section removal would orphan: {', '.join(holders)}. Move those "
+                "knowledge points to another section (rewrite their section_id) or "
+                "remove them first; a heading cannot delete mastered work.",
+                [],
+                {},
+            )
+        sections = [section for section in sections if section.id not in remove_sections]
+        for index, section in enumerate(sections):
+            section.order = index
+
     if not points:
         return (
+            [],
             [],
             f"That would leave module {module.name!r} with no knowledge points. A "
             "module needs at least one; remove the module with mastery_build if "
@@ -3814,16 +4822,17 @@ def _revise_points(
             [],
             {},
         )
-    if len(points) > _MAX_POINTS_PER_MODULE:
+    section_ids = {section.id for section in sections}
+    dangling = sorted({kp.section_id for kp in points if kp.section_id} - section_ids)
+    if dangling:
         return (
             [],
-            f"A module may hold at most {_MAX_POINTS_PER_MODULE} knowledge points; "
-            f"this revision would give {module.name!r} {len(points)}. Drop some, or "
-            "split the material across modules with mastery_build.",
+            [],
+            f"Knowledge points reference undeclared sections: {dangling}.",
             [],
             {},
         )
-    return points, None, reset_names, rewrite_ids
+    return points, sections, None, reset_names, rewrite_ids
 
 
 def _parse_modules_with_refs(
@@ -3839,46 +4848,65 @@ def _parse_modules_with_refs(
         return [], {}, _BUILD_SHAPE_ERROR
     modules: list[LearningModule] = []
     relation_refs: dict[str, RelationRefs] = {}
-    for i, (raw_name, raw_objective, raw_kps) in enumerate(entries):
+    for i, (raw_name, raw_objective, raw_groups) in enumerate(entries):
         index = offset + len(modules)
         module_id = f"{path_id}_m{index}"
         name = raw_name or fallback_module_name or f"Module {index + 1}"
         kps: list[KnowledgePoint] = []
-        for raw_kp in raw_kps:
-            kp_name = _display_name(raw_kp, _KP_NAME_KEYS)
-            if len(kp_name) < 2:
-                continue
-            kp_type = "concept"
-            prerequisite_refs: list[str] = []
-            topic_source_refs: list[str] = []
-            client_ref = ""
-            if isinstance(raw_kp, dict):
-                kp_type = str(raw_kp.get("type") or "concept").strip().lower()
-                if kp_type not in _ALLOWED_KP_TYPES:
-                    kp_type = "concept"
-                prerequisite_refs = normalize_refs(
-                    raw_kp.get("prerequisite_refs"), label="prerequisite"
+        sections: list[LearningSection] = []
+        for group_index, (section_name, raw_kps) in enumerate(raw_groups):
+            section_id = ""
+            if section_name is not None:
+                section_id = f"{module_id}_s{group_index}"
+                sections.append(
+                    LearningSection(
+                        id=section_id,
+                        name=section_name,
+                        order=len(sections),
+                    )
                 )
-                topic_source_refs = normalize_refs(
-                    raw_kp.get("topic_source_refs"), label="topic source"
+            for raw_kp in raw_kps:
+                kp_name = _display_name(raw_kp, _KP_NAME_KEYS)
+                if len(kp_name) < 2:
+                    continue
+                kp_type = "concept"
+                prerequisite_refs: list[str] = []
+                topic_source_refs: list[str] = []
+                client_ref = ""
+                if isinstance(raw_kp, dict):
+                    kp_type = str(raw_kp.get("type") or "concept").strip().lower()
+                    if kp_type not in _ALLOWED_KP_TYPES:
+                        kp_type = "concept"
+                    prerequisite_refs = normalize_refs(
+                        raw_kp.get("prerequisite_refs"), label="prerequisite"
+                    )
+                    topic_source_refs = normalize_refs(
+                        raw_kp.get("topic_source_refs"), label="topic source"
+                    )
+                    client_ref = str(raw_kp.get("client_ref") or "").strip()
+                kps.append(
+                    KnowledgePoint(
+                        id=f"{module_id}_kp{len(kps)}",
+                        name=kp_name,
+                        type=KnowledgeType(kp_type),
+                        module_id=module_id,
+                        section_id=section_id,
+                        required_visual_tasks=(raw_kp.get("required_visual_tasks") or [])
+                        if isinstance(raw_kp, dict)
+                        else [],
+                    )
                 )
-                client_ref = str(raw_kp.get("client_ref") or "").strip()
-            kps.append(
-                KnowledgePoint(
-                    id=f"{module_id}_kp{len(kps)}",
-                    name=kp_name,
-                    type=KnowledgeType(kp_type),
-                    module_id=module_id,
-                    required_visual_tasks=(raw_kp.get("required_visual_tasks") or [])
-                    if isinstance(raw_kp, dict)
-                    else [],
+                relation_refs[kps[-1].id] = RelationRefs(
+                    client_ref=client_ref,
+                    prerequisite_refs=prerequisite_refs,
+                    topic_source_refs=topic_source_refs,
                 )
-            )
-            relation_refs[kps[-1].id] = RelationRefs(
-                client_ref=client_ref,
-                prerequisite_refs=prerequisite_refs,
-                topic_source_refs=topic_source_refs,
-            )
+        # A section that ended up with no valid waypoint is not organisation;
+        # drop it and keep the flat mirror consistent with the declared tree.
+        used_sections = {section for section in {kp.section_id for kp in kps} if section}
+        sections = [section for section in sections if section.id in used_sections]
+        for order, section in enumerate(sections):
+            section.order = order
         if not kps:
             continue
         modules.append(
@@ -3887,6 +4915,7 @@ def _parse_modules_with_refs(
                 name=name,
                 order=index,
                 objective=raw_objective,
+                sections=sections,
                 knowledge_points=kps,
             )
         )
@@ -3912,8 +4941,10 @@ MASTERY_TOOL_TYPES: tuple[type[BaseTool], ...] = (
     MasterySkipQuestionTool,
     MasteryRepairQuestionTool,
     MasteryDeferObjectiveTool,
+    MasteryMarkMasteredTool,
     MasteryAssessTool,
     MasteryBuildTool,
+    MasteryPlanTool,
     MasteryModeTool,
     MasteryProfileTool,
     MasteryReviseTool,
@@ -3928,9 +4959,11 @@ __all__ = [
     "MASTERY_TOOL_TYPES",
     "MasteryAssessTool",
     "MasteryBuildTool",
+    "MasteryPlanTool",
     "MasteryDeferObjectiveTool",
     "MasteryGradeTool",
     "MasteryLeaveTool",
+    "MasteryMarkMasteredTool",
     "MasteryPathsTool",
     "MasteryModeTool",
     "MasteryNoteExplainedTool",

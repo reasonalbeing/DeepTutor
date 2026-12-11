@@ -109,6 +109,13 @@ def transfer_sessions(
                 expected = {name: values[name] for name in insert_columns}
                 if saved is None or dict(saved) != expected:
                     raise WorkspaceError("The conversation copy could not be verified.")
+        # [local patch: P-046] ``model_turn.system`` / ``.tools`` are stored once
+        # per distinct payload in ``message_metadata_blobs``; message rows keep
+        # only a digest. The table is content-addressed and holds a handful of
+        # rows, so copy it wholesale (INSERT OR IGNORE dedupes the destination's
+        # identical payloads). Without this a migrated conversation would keep
+        # dangling refs and silently lose its system prompt and tool schemas.
+        _copy_metadata_blobs(conn)
         copied = conn.execute(
             f"SELECT count(*) FROM target.sessions WHERE id IN ({selected})"  # nosec B608 - fixed tables and local schema; values bound
         ).fetchone()[0]
@@ -137,6 +144,30 @@ def transfer_sessions(
         raise
     finally:
         conn.close()
+
+
+def _copy_metadata_blobs(conn) -> None:
+    """Copy the content-addressed ``model_turn`` payloads into the target (#P-046)."""
+    source = conn.execute(
+        "SELECT name FROM main.sqlite_master WHERE type='table' AND name='message_metadata_blobs'"
+    ).fetchone()
+    if not source:
+        return
+    target = conn.execute(
+        "SELECT name FROM target.sqlite_master WHERE type='table' AND name='message_metadata_blobs'"
+    ).fetchone()
+    if not target:
+        conn.execute(
+            'CREATE TABLE target."message_metadata_blobs" ('
+            "sha256 TEXT PRIMARY KEY, codec TEXT NOT NULL, "
+            "raw_bytes INTEGER NOT NULL, blob BLOB NOT NULL, created_at REAL NOT NULL)"
+        )
+    conn.execute(
+        'INSERT OR IGNORE INTO target."message_metadata_blobs" '
+        "(sha256, codec, raw_bytes, blob, created_at) "
+        "SELECT sha256, codec, raw_bytes, blob, created_at "
+        'FROM main."message_metadata_blobs"'
+    )
 
 
 def _transfer_tables(selected: str):

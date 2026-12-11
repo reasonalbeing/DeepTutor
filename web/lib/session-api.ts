@@ -558,6 +558,48 @@ export async function deleteMessage(
   };
 }
 
+// [local patch: P-056] 压缩接口的结果。后端用 200 + compacted/summary_failed
+// 区分"压了""没得压""压了但摘要失败"，409 表示还有回合在写同一会话。
+export interface CompactSessionResult {
+  compacted: boolean;
+  tokens: number;
+  summaryFailed: boolean;
+  droppedTurns: number;
+}
+
+/** 409：同一会话还有回合在跑，等它结束再压。 */
+export class CompactionBusyError extends Error {
+  constructor(message = "A turn is still running in this session") {
+    super(message);
+    this.name = "CompactionBusyError";
+  }
+}
+
+/** [local patch: P-056] 手动触发一次历史压缩（`/compact` 与失败重试共用）。 */
+export async function compactSession(
+  sessionId: string,
+): Promise<CompactSessionResult> {
+  const response = await apiFetch(
+    apiUrl(`/api/sessions/${encodeURIComponent(sessionId)}/compact`),
+    { method: "POST" },
+  );
+  if (response.status === 409) throw new CompactionBusyError();
+  if (!response.ok) throw new Error(`Request failed: ${response.status}`);
+  const payload = (await response.json()) as {
+    compacted?: boolean;
+    tokens?: number;
+    summary_failed?: boolean;
+    dropped_turns?: number;
+  };
+  return {
+    compacted: payload.compacted === true,
+    tokens: typeof payload.tokens === "number" ? payload.tokens : 0,
+    summaryFailed: payload.summary_failed === true,
+    droppedTurns:
+      typeof payload.dropped_turns === "number" ? payload.dropped_turns : 0,
+  };
+}
+
 export async function updateBranchSelection(
   sessionId: string,
   selectedBranches: Record<string, number>,

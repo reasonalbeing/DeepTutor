@@ -88,6 +88,11 @@ class LLMProvider(ABC):
         "temporarily unavailable",
     )
     _RETRYABLE_HTTP_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+    # 404 needs its own judgement: a plain 404 means a wrong path/model and must stay
+    # permanent, while upstream gateways also emit 404 for transient jitter. Only the
+    # latter bodies carry these markers, so they are kept out of the status-code set.
+    # [local patch: P-002]
+    _RETRYABLE_404_MARKERS = ("not_found_error", "resource not found")
     _HTTP_STATUS_PATTERNS = (
         re.compile(r"\bHTTP(?:/\d+(?:\.\d+)?)?\s+(?P<code>[1-5]\d{2})\b", re.IGNORECASE),
         re.compile(
@@ -314,6 +319,13 @@ class LLMProvider(ABC):
         return min(matches)[1] if matches else None
 
     @classmethod
+    def _is_retryable_404(cls, content: str | None) -> bool:
+        # [local patch: P-002] upstream "resource not found" 404s are transient jitter;
+        # any other 404 (bad path, wrong model name) stays permanent.
+        err = (content or "").lower()
+        return any(marker in err for marker in cls._RETRYABLE_404_MARKERS)
+
+    @classmethod
     def _is_transient_error(
         cls,
         content: str | None,
@@ -322,10 +334,14 @@ class LLMProvider(ABC):
         exception: Exception | None = None,
     ) -> bool:
         if status_code is not None:
+            if status_code == 404:
+                return cls._is_retryable_404(content)
             return status_code in cls._RETRYABLE_HTTP_STATUS_CODES
         err = (content or "").lower()
         message_status = cls._status_code_from_message(err)
         if message_status is not None:
+            if message_status == 404:
+                return cls._is_retryable_404(err)
             return message_status in cls._RETRYABLE_HTTP_STATUS_CODES
         if isinstance(exception, (TimeoutError, ConnectionError)):
             return True

@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -399,15 +400,25 @@ function Handles({ editor }: { editor: NotesEditor }) {
   useLayoutEffect(() => {
     const root = handleRoot.current
     if (!blockId || !root) return
-    root.style.transform = ''
     const outer = editor.domElement?.querySelector<HTMLElement>(
       `.bn-block-outer[data-id="${CSS.escape(blockId)}"]`
     )
     const content = outer?.querySelector<HTMLElement>(':scope > .bn-block > .bn-block-content')
-    if (!outer || !content) return
+    if (!outer || !content) {
+      root.style.transform = ''
+      return
+    }
+    // [local patch: P-027] Read all geometry before the single style write.
+    // The old code reset `transform` first, then read four rects/styles and
+    // wrote `transform` again — a forced synchronous layout on every hover
+    // re-render. The handle's own transform cannot affect any measured box
+    // (ancestor/sibling rects or its own layout height), so dropping the
+    // reset is safe. Safe: identical translateY, same early-return reset,
+    // no measurement, caret or focus behaviour changes.
+    const rootHeight = root.offsetHeight
     const top = outer.getBoundingClientRect().top
     const inline = content.querySelector<HTMLElement>('.bn-inline-content')
-    let center = content.getBoundingClientRect().top - top + root.offsetHeight / 2
+    let center = content.getBoundingClientRect().top - top + rootHeight / 2
     if (inline) {
       const range = document.createRange()
       range.selectNodeContents(inline)
@@ -417,7 +428,7 @@ function Handles({ editor }: { editor: NotesEditor }) {
       const lineHeight = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.5
       center = line ? line.top + line.height / 2 - top : box.top + lineHeight / 2 - top
     }
-    root.style.transform = `translateY(${center - root.offsetHeight / 2}px)`
+    root.style.transform = `translateY(${center - rootHeight / 2}px)`
   }, [blockId, editor])
   // A menu left open by a click elsewhere would keep the handles frozen on
   // this block, and no other block would show its own.
@@ -784,8 +795,16 @@ export default function NoteEditor({
   useLayoutEffect(() => {
     latest.current = { onChange, onReady, onAI, onFocusBlock }
   }, [onChange, onReady, onAI, onFocusBlock])
-  const editor = useCreateBlockNote(
-    {
+  // [local patch: P-027] The options object — including fitSchema's recursive
+  // map of every block — was rebuilt on every parent re-render, and every
+  // keystroke propagates onChange upward into one. useCreateBlockNote only
+  // reads these options when page.id changes (see its own dep array), so
+  // page.id is exactly the set of inputs the editor can observe. Safe: the
+  // editor instance, undo history, document and caret behaviour stay the
+  // same; only throwaway allocations and a discarded deep map move behind a
+  // memo. Nothing is saved earlier or later, and no content is dropped.
+  const editorOptions = useMemo(
+    () => ({
       schema,
       tables: { headers: true },
       extensions: [noteInputRules],
@@ -806,7 +825,7 @@ export default function NoteEditor({
             typeof schema.styleSchema
           >[])
         : undefined,
-      uploadFile: async file => {
+      uploadFile: async (file: File) => {
         const body = new FormData()
         body.append('file', file)
         const res = await apiFetch(apiUrl(`/api/documents/${page.id}/assets`), {
@@ -819,8 +838,31 @@ export default function NoteEditor({
         }
         return (await res.json()).url as string
       },
-    },
+    }),
+    // The editor reads these options only when page.id changes (its own dep
+    // array); i18n/t/blocks are deliberately not dependencies here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [page.id]
+  )
+  const editor = useCreateBlockNote(editorOptions, [page.id])
+  // [local patch: P-027] Stable BlockNote callbacks: the previous inline
+  // arrows changed identity on every re-render. Safe: each still reads the
+  // live handlers through `latest` at call time, so content, save timing,
+  // undo and caret/focus behaviour are unchanged.
+  const handleEditorChange = useCallback(() => {
+    if (ready.current) latest.current.onChange(editor.document as NoteBlock[])
+  }, [editor])
+  const handleSelectionChange = useCallback(() => {
+    if (!ready.current || !latest.current.onFocusBlock) return
+    try {
+      latest.current.onFocusBlock(editor.getTextCursorPosition().block.id)
+    } catch {
+      // No text cursor (a node selection on a card).
+    }
+  }, [editor])
+  const handleThreadAsk = useCallback(
+    (blockId: string) => latest.current.onAI({ blockId }),
+    []
   )
   useEffect(() => {
     const retry = (event: Event) => {
@@ -938,7 +980,10 @@ export default function NoteEditor({
     },
     [editor]
   )
-  const getItems = async (query: string): Promise<NoteMenuItem[]> => {
+  // [local patch: P-027] The slash-menu factory was re-created on every
+  // re-render. Safe: identical items for the same editor/t/ai; menu contents,
+  // shortcuts and insertion behaviour are unchanged.
+  const getItems = useCallback(async (query: string): Promise<NoteMenuItem[]> => {
     const insert = (block: Record<string, unknown>) => {
       const current = editor.getTextCursorPosition().block
       const empty =
@@ -1231,8 +1276,11 @@ export default function NoteEditor({
     return items.filter(i =>
       [i.title, ...(i.aliases || [])].some(label => label.toLowerCase().includes(needle))
     )
-  }
-  const pageItems = async (query: string): Promise<NoteMenuItem[]> => {
+  }, [editor, t, ai])
+  // [local patch: P-027] Stable page-link loader for the `[[`/`@` menus.
+  // Safe: the same query and page yield the same items; the async fetch and
+  // selection behaviour are unchanged.
+  const pageItems = useCallback(async (query: string): Promise<NoteMenuItem[]> => {
     const { documents } = await listNotes()
     return documents
       .filter(d => d.id !== page.id && d.title.toLowerCase().includes(query.toLowerCase()))
@@ -1249,7 +1297,7 @@ export default function NoteEditor({
             ' ',
           ]),
       }))
-  }
+  }, [page.id, t, editor])
   const Toolbar = () => {
     const activeStyles = useActiveStyles(editor)
     const [panel, setPanel] = useState<'link' | 'ai' | 'color' | null>(null)
@@ -1532,17 +1580,8 @@ export default function NoteEditor({
         tableHandles={false}
         emojiPicker={false}
         comments={false}
-        onChange={() => {
-          if (ready.current) latest.current.onChange(editor.document as NoteBlock[])
-        }}
-        onSelectionChange={() => {
-          if (!ready.current || !latest.current.onFocusBlock) return
-          try {
-            latest.current.onFocusBlock(editor.getTextCursorPosition().block.id)
-          } catch {
-            // No text cursor (a node selection on a card).
-          }
-        }}
+        onChange={handleEditorChange}
+        onSelectionChange={handleSelectionChange}
       >
         <NoteThreadMarkers
           editor={editor}
@@ -1553,7 +1592,7 @@ export default function NoteEditor({
           interactive={threadsInteractive}
           onOpen={onOpenThread}
           onDelete={onDeleteThread}
-          onAsk={blockId => latest.current.onAI({ blockId })}
+          onAsk={handleThreadAsk}
         />
         {activeThread && (
           // The line the open conversation is about stays marked while it is open.

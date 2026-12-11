@@ -32,6 +32,7 @@ import {
 } from "@/lib/mastery-mode";
 import { LearnerProfileCard } from "@/components/space/learning/LearnerProfileCard";
 import { ModuleOutline } from "@/components/space/learning/ModuleOutline";
+import { CoursePlanCard } from "@/components/space/learning/CoursePlanCard";
 import { ConfirmDialog } from "@/components/space/learning/ConfirmDialog";
 import { EditTopicRouteDialog } from "@/components/space/learning/EditTopicRouteDialog";
 import { LearningBoard } from "@/components/space/learning/LearningBoard";
@@ -66,6 +67,7 @@ import {
 } from "@/lib/learning-api";
 import { setPendingPrompt } from "@/lib/pending-prompt";
 import { NEXT_CTA_LABELS, NEXT_LABELS } from "@/components/space/learning/next-step-copy";
+import { outlineChapters, outlineLocationOf } from "@/lib/mastery-outline";
 
 export default function MasteryTopicPage() {
   const params = useParams<{ pathId: string }>();
@@ -192,9 +194,7 @@ export default function MasteryTopicPage() {
 
   useEffect(() => {
     if (!selectedId || !topic) return;
-    const stillThere = topic.map.modules.some((module) =>
-      module.knowledge_points.some((point) => point.id === selectedId),
-    );
+    const stillThere = Boolean(outlineLocationOf(outlineChapters(topic.map), selectedId));
     if (!stillThere) setSelectedId(null);
   }, [selectedId, topic]);
 
@@ -205,6 +205,18 @@ export default function MasteryTopicPage() {
     [topic],
   );
   const displayName = topic ? topicDisplayName(topic, t) : "";
+  // Where the tutor's next point sits, so the "next up" line names its chapter
+  // and section instead of presenting it detached from the outline.
+  const nextLocation = useMemo(
+    () =>
+      topic
+        ? outlineLocationOf(
+            outlineChapters(topic.map),
+            topic.next.knowledge_point_id,
+          )
+        : null,
+    [topic],
+  );
 
   const refresh = async () => {
     await Promise.all([loadTopic(), loadSessions()]);
@@ -455,7 +467,7 @@ export default function MasteryTopicPage() {
               className="dt-quiet-button"
             >
               <PencilRuler className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">{t("Edit modules")}</span>
+              <span className="hidden sm:inline">{t("Edit chapters")}</span>
             </button>
             <details className="relative">
               <summary className="dt-quiet-button is-icon cursor-pointer list-none">
@@ -552,6 +564,13 @@ export default function MasteryTopicPage() {
                     )
                   : nextCopy}
               </p>
+              {!needsRouteRepair && nextLocation && !nextLocation.section.implicit && (
+                <p className="mt-1 truncate text-[11px] text-[var(--muted-foreground)]/75">
+                  {nextLocation.chapter.name}
+                  <span aria-hidden> · </span>
+                  {nextLocation.section.name || t("Untitled section")}
+                </p>
+              )}
             </div>
           </div>
           {needsRouteRepair ? (
@@ -561,7 +580,7 @@ export default function MasteryTopicPage() {
               className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[var(--primary)] px-3.5 text-[13px] font-medium text-[var(--primary-foreground)] transition hover:opacity-90"
             >
               <PencilRuler className="h-4 w-4" />
-              {t("Add modules")}
+              {t("Add chapters")}
               <ArrowRight className="h-3.5 w-3.5" />
             </button>
           ) : (
@@ -599,6 +618,12 @@ export default function MasteryTopicPage() {
           )}
         </section>
 
+        {/* [local patch: P-055] The course's own plan: what it covers, how it
+            is taught, how it is checked. Collapsed to one line so it stays
+            context for the outline rather than competing with it, and absent
+            entirely on a path whose tutor has not written one. */}
+        <CoursePlanCard plan={topic.teaching_plan} className="mt-5 flex-none" />
+
         <div className="mt-6 grid flex-none grid-cols-1 items-start gap-7 lg:min-h-0 lg:flex-1 lg:grid-cols-[minmax(0,1fr)_340px] lg:items-stretch">
           {needsRouteRepair ? (
             // A goal starts without an outline: the first session is where the
@@ -634,7 +659,7 @@ export default function MasteryTopicPage() {
                 className="mt-3 inline-flex h-9 items-center gap-2 rounded-xl px-3 text-[13px] text-[var(--muted-foreground)] transition hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
               >
                 <PencilRuler className="h-3.5 w-3.5" />
-                {t("Write the modules myself")}
+                {t("Write the chapters myself")}
               </button>
             </section>
           ) : (

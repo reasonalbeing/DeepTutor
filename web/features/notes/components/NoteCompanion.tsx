@@ -295,6 +295,32 @@ function ThreadPanel({
     [insertHere, saveAsSubpage, t]
   )
 
+  // [local patch: P-017] Stable identities for the handlers handed to the
+  // memoised ChatMessageList. Inline arrows here were recreated on every
+  // streamed delta, invalidating every memoised AssistantMessage row.
+  const handleCopyAssistantMessage = useCallback(
+    (content: string) => copyText(content),
+    []
+  )
+  const handlePreviewAttachment = useCallback(
+    (attachment: MessageAttachment) => {
+      setViewerOpen(true)
+      viewerPanelRef.current?.openFileTab(attachment)
+    },
+    []
+  )
+  const handleLoadMessageTrace = useCallback(
+    (messageId: number) =>
+      state.sessionId ? loadMessageTrace(state.sessionId, messageId) : Promise.resolve(),
+    [state.sessionId, loadMessageTrace]
+  )
+  const handleReleaseMessageTrace = useCallback(
+    (messageId: number) => {
+      if (state.sessionId) releaseMessageTrace(state.sessionId, messageId)
+    },
+    [state.sessionId, releaseMessageTrace]
+  )
+
   const submit = useCallback(
     (content: string, make: string | null, again = false) => {
       setError('')
@@ -421,7 +447,7 @@ function ThreadPanel({
             isStreaming={streaming}
             sessionId={state.sessionId}
             language={state.language}
-            onCopyAssistantMessage={content => copyText(content)}
+            onCopyAssistantMessage={handleCopyAssistantMessage}
             onRegenerateMessage={onRegenerate}
             onDeleteTurn={deleteTurn}
             selectedBranches={state.selectedBranches}
@@ -429,16 +455,9 @@ function ThreadPanel({
             onSwitchBranch={switchBranch}
             onSubmitUserReply={submitUserReply}
             onConfirmOutline={confirmResearchOutline}
-            onPreviewAttachment={(attachment: MessageAttachment) => {
-              setViewerOpen(true)
-              viewerPanelRef.current?.openFileTab(attachment)
-            }}
-            onLoadMessageTrace={messageId =>
-              state.sessionId ? loadMessageTrace(state.sessionId, messageId) : Promise.resolve()
-            }
-            onReleaseMessageTrace={messageId => {
-              if (state.sessionId) releaseMessageTrace(state.sessionId, messageId)
-            }}
+            onPreviewAttachment={handlePreviewAttachment}
+            onLoadMessageTrace={handleLoadMessageTrace}
+            onReleaseMessageTrace={handleReleaseMessageTrace}
             showModeBadge={false}
             compactActions
             assistantActions={replyActions}

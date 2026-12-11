@@ -13,7 +13,7 @@ import {
   type RefObject,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { Bot, Check, Languages, UserRound } from "lucide-react";
+import { Archive, Bot, Check, Languages, UserRound } from "lucide-react";
 import ChatSpaceMenu, {
   type ChatSpaceSelectionCounts,
 } from "@/components/chat/space/ChatSpaceMenu";
@@ -78,6 +78,12 @@ interface ComposerInputProps {
   replyLanguageDefaultLabel?: string;
   replyLanguageDisabled?: boolean;
   onReplyLanguageChange?: (value: string) => void;
+  /**
+   * [local patch: P-049] Compress the conversation history into a summary.
+   * When provided, ``/compact`` appears in the slash menu; surfaces without a
+   * session to compact simply omit it.
+   */
+  onCompact?: () => void;
   languagePickerBelow?: boolean;
   /**
    * Override the default placeholder. When unset, falls back to the
@@ -121,6 +127,12 @@ export interface ComposerInputHandle {
 }
 
 export function shouldOpenAtPopup(value: string, cursorPos: number): boolean {
+  // [local patch: P-023-1] The popup regex can only match when an "@" sits
+  // before the caret. Ordinary prose (nearly every keystroke) returns here
+  // without slicing the value or running a regex. The guard is necessary,
+  // not approximate: a match requires a literal "@" within the prefix.
+  const firstAt = value.indexOf("@");
+  if (firstAt < 0 || firstAt >= cursorPos) return false;
   const prefix = value.slice(0, cursorPos);
   return /(^|\s)@[^\s]*$/.test(prefix);
 }
@@ -131,11 +143,20 @@ export function stripTrailingAtMention(value: string): string {
 
 /** The text typed after a trailing ``@`` (the agent-mention query), or "". */
 export function atMentionQuery(value: string, cursorPos: number): string {
+  // [local patch: P-023-1] Same necessary-condition guard as above; returns
+  // exactly what the old regex returned when no "@" precedes the caret.
+  const firstAt = value.indexOf("@");
+  if (firstAt < 0 || firstAt >= cursorPos) return "";
   const match = /(^|\s)@([^\s]*)$/.exec(value.slice(0, cursorPos));
   return match ? match[2] : "";
 }
 
-type SlashCommand = "persona" | "language";
+// [local patch: P-049] "/compact" joins the slash commands.
+type SlashCommand = "persona" | "language" | "compact";
+
+// [local patch: P-023-1] Shared empty result. Every ordinary keystroke used
+// to allocate a fresh [] here (and then hand it to setState). Never mutated.
+const EMPTY_SLASH_COMMANDS: SlashCommand[] = [];
 
 /** Slash commands only match at the start of the composer. */
 export function matchingSlashCommands(
@@ -143,8 +164,14 @@ export function matchingSlashCommands(
   cursorPos: number,
   enabled: readonly SlashCommand[] = ["persona", "language"],
 ): SlashCommand[] {
+  // [local patch: P-023-1] The regex requires a leading "/" and a non-empty
+  // enabled list; both are necessary conditions, so skipping the slice/filter
+  // here produces the same result. charCodeAt(0) === 47 is ASCII "/".
+  if (cursorPos <= 0 || value.charCodeAt(0) !== 47 || enabled.length === 0) {
+    return EMPTY_SLASH_COMMANDS;
+  }
   const match = /^\/([a-z]*)$/i.exec(value.slice(0, cursorPos));
-  if (!match) return [];
+  if (!match) return EMPTY_SLASH_COMMANDS;
   const query = match[1].toLowerCase();
   return enabled.filter((command) => command.startsWith(query));
 }
@@ -189,6 +216,8 @@ export const ComposerInput = memo(
       replyLanguageDefaultLabel = "English",
       replyLanguageDisabled = false,
       onReplyLanguageChange,
+      // [local patch: P-049]
+      onCompact,
       languagePickerBelow = false,
       placeholder,
       placeholderCompletion,
@@ -212,10 +241,12 @@ export const ComposerInput = memo(
     const [atQuery, setAtQuery] = useState("");
     const slashListId = useId();
     const languageListId = useId();
+    // [local patch: P-049] "/compact" only when the surface can compact.
     const availableSlashCommands = useMemo<SlashCommand[]>(() => [
       ...(onOpenPersonaSelector ? ["persona" as const] : []),
       ...(onReplyLanguageChange && !replyLanguageDisabled ? ["language" as const] : []),
-    ], [onOpenPersonaSelector, onReplyLanguageChange, replyLanguageDisabled]);
+      ...(onCompact ? ["compact" as const] : []),
+    ], [onOpenPersonaSelector, onReplyLanguageChange, replyLanguageDisabled, onCompact]);
     const languageChoices = useMemo(() => [
       {
         value: "",
@@ -250,6 +281,23 @@ export const ComposerInput = memo(
       setInput(value);
     }, []);
 
+    // [local patch: P-023-2] Matching is pure: when the new command list has
+    // the same contents as the last one, keep the old array reference and
+    // skip setSlashCommands entirely. That removes a needless state update
+    // (and a second render of the open popup) from every ordinary keystroke.
+    // `handleSelectSlashCommand` clears state and cache together, so a later
+    // "same result" cannot leave the two out of sync.
+    const slashCommandsRef = useRef<SlashCommand[]>(EMPTY_SLASH_COMMANDS);
+    const setSlashCommandsStable = useCallback((next: SlashCommand[]) => {
+      const previous = slashCommandsRef.current;
+      if (
+        previous.length === next.length &&
+        previous.every((command, index) => command === next[index])
+      ) return;
+      slashCommandsRef.current = next;
+      setSlashCommands(next);
+    }, []);
+
     useImperativeHandle(
       ref,
       () => ({
@@ -280,37 +328,50 @@ export const ComposerInput = memo(
 
     const updateSlashPopup = useCallback((value: string, cursorPos: number) => {
       const matches = matchingSlashCommands(value, cursorPos, availableSlashCommands);
-      setSlashCommands(matches);
-      setActiveSlashIndex(0);
-      setShowSlashPopup(matches.length > 0);
-      setShowLanguagePopup(false);
-    }, [availableSlashCommands]);
+      setSlashCommandsStable(matches);
+      // [local patch: P-023-2] Functional updates keep the same observable
+      // behaviour (the index still resets to 0 and a keystroke still closes
+      // the language list) while letting React bail out when nothing changes.
+      setActiveSlashIndex((index) => (index === 0 ? index : 0));
+      setShowSlashPopup((open) =>
+        open === (matches.length > 0) ? open : matches.length > 0,
+      );
+      setShowLanguagePopup((open) => (open ? false : open));
+    }, [availableSlashCommands, setSlashCommandsStable]);
+
+    // [local patch: P-023-3] One place derives both @ states from the value
+    // and caret. Change and click now share it; setting an unchanged boolean
+    // or string no longer schedules a render on every key.
+    const updateAtPopup = useCallback((value: string, cursorPos: number) => {
+      const atOpen = shouldOpenAtPopup(value, cursorPos);
+      setShowAtPopup((open) => (open === atOpen ? open : atOpen));
+      const query = atOpen ? atMentionQuery(value, cursorPos) : "";
+      setAtQuery((previous) => (previous === query ? previous : query));
+    }, []);
 
     const handleInputChange = useCallback(
       (e: React.ChangeEvent<HTMLTextAreaElement>) => {
         const value = e.target.value;
         const cursorPos = e.target.selectionStart ?? value.length;
-        setArmed(false);
+        // [local patch: P-023-3] Same reset as before, but a no-op when the
+        // backspace-arm state is already false.
+        setArmed((wasArmed) => (wasArmed ? false : wasArmed));
         setInputBoth(value);
         onInputChange(value);
-        const atOpen = shouldOpenAtPopup(value, cursorPos);
-        setShowAtPopup(atOpen);
-        setAtQuery(atOpen ? atMentionQuery(value, cursorPos) : "");
+        updateAtPopup(value, cursorPos);
         updateSlashPopup(value, cursorPos);
       },
-      [setInputBoth, onInputChange, updateSlashPopup],
+      [setInputBoth, onInputChange, updateAtPopup, updateSlashPopup],
     );
 
     const handleTextareaClick = useCallback(
       (e: React.MouseEvent<HTMLTextAreaElement>) => {
         const target = e.currentTarget;
         const cursorPos = target.selectionStart ?? target.value.length;
-        const atOpen = shouldOpenAtPopup(target.value, cursorPos);
-        setShowAtPopup(atOpen);
-        setAtQuery(atOpen ? atMentionQuery(target.value, cursorPos) : "");
+        updateAtPopup(target.value, cursorPos);
         updateSlashPopup(target.value, cursorPos);
       },
-      [updateSlashPopup],
+      [updateAtPopup, updateSlashPopup],
     );
 
     const handleSelectSlashCommand = useCallback((command: SlashCommand) => {
@@ -318,9 +379,16 @@ export const ComposerInput = memo(
       setInputBoth("");
       onInputChange("");
       setShowSlashPopup(false);
-      setSlashCommands([]);
+      // [local patch: P-023-2] Clear the identity cache together with state,
+      // otherwise the next equivalent match would be skipped as "unchanged".
+      setSlashCommandsStable(EMPTY_SLASH_COMMANDS);
       if (command === "persona") {
         onOpenPersonaSelector?.();
+        return;
+      }
+      // [local patch: P-049] Compaction runs without opening a picker.
+      if (command === "compact") {
+        onCompact?.();
         return;
       }
       const selectedIndex = languageChoices.findIndex(
@@ -329,7 +397,7 @@ export const ComposerInput = memo(
       setActiveLanguageIndex(Math.max(0, selectedIndex));
       setShowLanguagePopup(true);
       textareaRef.current?.focus();
-    }, [setInputBoth, onInputChange, onOpenPersonaSelector, languageChoices, replyLanguageOverride, textareaRef]);
+    }, [setInputBoth, onInputChange, setSlashCommandsStable, onOpenPersonaSelector, onCompact, languageChoices, replyLanguageOverride, textareaRef]);
 
     const handleSelectReplyLanguage = useCallback((value: string) => {
       setShowLanguagePopup(false);
@@ -660,7 +728,12 @@ export const ComposerInput = memo(
               className="w-[300px] rounded-xl border border-[var(--border)] bg-[var(--popover)] py-1.5 shadow-lg backdrop-blur-md"
             >
               {slashCommands.map((command, index) => {
-                const Icon = command === "persona" ? UserRound : Languages;
+                const Icon =
+                  command === "persona"
+                    ? UserRound
+                    : command === "compact"
+                      ? Archive // [local patch: P-049]
+                      : Languages;
                 return (
                   <button
                     key={command}
@@ -683,12 +756,18 @@ export const ComposerInput = memo(
                     />
                     {/* Command syntax tokens must not be localized. */}
                     <span className="font-medium text-[var(--foreground)]">
-                      {command === "persona" ? "/persona" : "/language"}
+                      {command === "persona"
+                        ? "/persona"
+                        : command === "compact"
+                          ? "/compact"
+                          : "/language"}
                     </span>
                     <span className="min-w-0 truncate text-[var(--muted-foreground)]">
                       {command === "persona"
                         ? t("Switch the persona for this chat session")
-                        : t("Switch the reply language for this chat session")}
+                        : command === "compact"
+                          ? t("Compress the conversation history into a summary")
+                          : t("Switch the reply language for this chat session")}
                     </span>
                   </button>
                 );

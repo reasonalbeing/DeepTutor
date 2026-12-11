@@ -61,7 +61,18 @@ def workspace_system_note(
             "DEEPTUTOR_WORKSPACE_ROOT 与 workspace 工具返回的精确相对路径拼接；"
             "不要输出该环境变量的值。\n"
             "要让用户打开文件，先调用 workspace_present，再在 Markdown 中使用它返回的精确相对"
-            f"路径。不要直接粘贴内部下载 URL。{export}"
+            f"路径。不要直接粘贴内部下载 URL。{export}\n"
+            # [local patch: P-048] inline image display contract
+            "要在回复中直接展示工作区图片（图文并茂的讲解），必须在本轮回复里完成三步："
+            "先确保图片已保存在工作区；再调用 workspace_present 发布（items[].path 填工作区相对路径，"
+            "可选 title 与 caption）；最后在希望图片出现的那一行写 Markdown 图片语法 "
+            "`![简明说明](workspace_present 返回的精确相对路径)`。"
+            "图片可以出现在正文任意位置，一次回复可以插多张，不必堆在结尾。"
+            "只有经 workspace_present 发布过的文件才会内联显示；只写路径或只写普通链接不算。"
+            "引用之前轮次生成过的图片时，必须在本轮重新调用 workspace_present，"
+            "否则本条回复没有附件，图片会显示为破图。"
+            "原创插画、概念图、海报、写实场景用 imagegen；程序化图表、示意图、公式动画，"
+            "或加工已有图片用 exec。只使用工具返回的相对路径，不要输出 /files/... 这类内部下载 URL。"
         )
     writable = (
         f"The only default writable directory for this turn is `{output}/`. "
@@ -89,7 +100,21 @@ def workspace_system_note(
         "DEEPTUTOR_WORKSPACE_ROOT environment variable with the exact relative path returned "
         "by a workspace tool; never print the variable's value.\n"
         "To let the user open a file, call workspace_present first, then use the exact relative "
-        f"path it returns in Markdown. Never paste an internal download URL. {export}"
+        f"path it returns in Markdown. Never paste an internal download URL. {export}\n"
+        # [local patch: P-048] inline image display contract
+        "To display a workspace image inline in your reply (an illustrated explanation), do all "
+        "three in the current reply: make sure the image is saved in the workspace; call "
+        "workspace_present on it (items[].path takes the workspace-relative path; title and "
+        "caption are optional); then put Markdown image syntax "
+        "`![short description](the exact relative path workspace_present returned)` on the line "
+        "where the image should appear. Images may appear anywhere in the body and one reply may "
+        "include several, so do not pile them at the end. Only presented files render inline; a "
+        "bare path or a plain link does not. When reusing an image generated in an earlier turn, "
+        "call workspace_present again in the current turn; otherwise this reply carries no "
+        "attachment and the image renders broken. Use imagegen for original illustrations, "
+        "concept art, posters, or photorealistic scenes; use exec for programmatic charts, "
+        "diagrams, formula animations, or editing an existing image. Use only the exact relative "
+        "paths tools return; never paste an internal /files/... download URL."
     )
 
 

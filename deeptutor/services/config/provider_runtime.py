@@ -10,7 +10,10 @@ from urllib.parse import urlparse
 
 from deeptutor.services.imagegen.config import ImagegenConfig
 from deeptutor.services.keypool import primary_api_key
-from deeptutor.services.model_selection import LLMSelection, apply_llm_selection_to_catalog
+from deeptutor.services.model_selection import (
+    LLMSelection,
+    apply_llm_selection_to_catalog,
+)
 from deeptutor.services.provider_registry import (
     NANOBOT_LLM_PROVIDERS,
     PROVIDERS,
@@ -131,6 +134,13 @@ SEARCH_PROVIDERS: dict[str, SearchProviderSpec] = {
         soft_fallback=False,
         supports_answer=True,
     ),
+    # AnySearch SERP engine (``POST /v1/search``); rows wrap under data.results.
+    "anysearch": SearchProviderSpec(
+        label="AnySearch",
+        requires_api_key=True,
+        soft_fallback=False,
+        supports_answer=False,
+    ),  # [local patch: P-047]
 }
 
 # The credential-free provider every soft fallback lands on.
@@ -328,7 +338,13 @@ EMBEDDING_PROVIDERS: dict[str, EmbeddingProviderSpec] = {
         label="Aliyun DashScope",
         adapter="dashscope_native",
         default_api_base=EMBEDDING_PROVIDER_DEFAULT_ENDPOINTS["aliyun"],
-        keywords=("dashscope", "qwen3-vl-embedding", "qwen3-embedding", "aliyun", "bailian"),
+        keywords=(
+            "dashscope",
+            "qwen3-vl-embedding",
+            "qwen3-embedding",
+            "aliyun",
+            "bailian",
+        ),
         is_local=False,
         default_model="qwen3-vl-embedding",
         default_dim=2560,
@@ -740,6 +756,9 @@ class ResolvedLLMConfig:
     api_format: str = "auto"
     reasoning_effort: str | None = None
     context_window: int | None = None
+    # [local patch: P-050] real per-model output cap from the catalog entry;
+    # ``None`` means "not configured" so callers keep their own default.
+    max_tokens: int | None = None
     # The active model's explicit capability overrides (see MODEL_CAPABILITY_KEYS).
     capabilities: dict[str, bool] = field(default_factory=dict)
 
@@ -898,7 +917,9 @@ def _active_profile_and_model(
     return profile, model
 
 
-def _collect_provider_pool(catalog: dict[str, Any]) -> dict[str, NormalizedProviderConfig]:
+def _collect_provider_pool(
+    catalog: dict[str, Any],
+) -> dict[str, NormalizedProviderConfig]:
     providers: dict[str, NormalizedProviderConfig] = {}
     llm_profiles = catalog.get("services", {}).get("llm", {}).get("profiles", [])
     for raw in llm_profiles:
@@ -1029,6 +1050,13 @@ def resolve_llm_runtime_config(
     if (model or {}).get("context_window_source") == "default":
         context_window = None
 
+    # [local patch: P-050] the model entry's real output-token ceiling. Unknown
+    # keys round-trip through the settings editor, so users can set this per
+    # model. ``_coerce_optional_int`` already rejects <= 0 / unparseable values.
+    max_tokens = _coerce_optional_int((model or {}).get("max_tokens"))
+    if max_tokens is None:
+        max_tokens = _coerce_optional_int((model or {}).get("max_output_tokens"))
+
     provider_pool = _collect_provider_pool(loaded)
     spec = _choose_resolved_provider(
         hint=binding_hint,
@@ -1076,6 +1104,7 @@ def resolve_llm_runtime_config(
         api_format=api_format,
         reasoning_effort=reasoning_effort,
         context_window=context_window,
+        max_tokens=max_tokens,  # [local patch: P-050]
         capabilities=_model_capabilities(model),
     )
 

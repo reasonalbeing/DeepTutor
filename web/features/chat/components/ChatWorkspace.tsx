@@ -1,6 +1,8 @@
 "use client";
 
 import { COMMAND_CONFIRMATION_FAILED } from "@/features/chat/transport/command-delivery";
+import { apiFetch, apiUrl } from "@/shared/api/client"; // [local patch: P-049]
+// [local patch: P-030] temporary render profiler; removed after acceptance.
 
 import { ResourceReuseContext, useResourceReusePolicy } from "@/components/chat/home/ResourceReuse";
 import { retainedKnowledgeBases } from "@/lib/resource-reuse";
@@ -36,6 +38,8 @@ import type { SelectedHistorySession } from "@/components/chat/HistorySessionPic
 import type { SelectedQuestionEntry } from "@/components/chat/QuestionBankPicker";
 import ChatComposer from "@/components/chat/home/ChatComposer";
 import { ChatMessageList } from "@/features/chat/messages";
+// [local patch: P-031] 列表窗口化的默认行数（与列表组件同一常量）。
+// [local patch: P-031 fix] 窗口由 ChatMessageList 自己维护，页面只传 jumpTarget。
 import { TurnNavigator } from "@/components/chat/home/TurnNavigator";
 import SessionLoadingView from "@/components/chat/home/SessionLoadingView";
 import {
@@ -340,6 +344,57 @@ export default function ChatWorkspace() {
         }
       });
   }, [setReplyLanguageOverride, state.sessionKey, t]);
+
+  // [local patch: P-049] Manual history compaction via /compact. The endpoint
+  // persists a summary and returns the remaining token count; it appends no
+  // chat message, so there is nothing to add to the transcript here.
+  const handleCompact = useCallback(() => {
+    const sessionId = state.sessionId;
+    if (!sessionId) {
+      notify(t("Compaction failed"), { tone: "error" });
+      return;
+    }
+    notify(t("Compacting conversation history…"));
+    void (async () => {
+      try {
+        const response = await apiFetch(
+          apiUrl(`/api/sessions/${encodeURIComponent(sessionId)}/compact`),
+          { method: "POST" },
+        );
+        const result = (await response.json()) as {
+          compacted?: boolean;
+          tokens?: number;
+          // [local patch: P-052] A failed summary still answers 200 with
+          // ``compacted: false``; these flags tell it apart from "nothing to do".
+          summary_failed?: boolean;
+          dropped_turns?: number;
+        };
+        if (result.compacted === true) {
+          notify(
+            t("History compacted (about {{tokens}} tokens now)", {
+              tokens: result.tokens ?? 0,
+            }),
+          );
+        } else if (result.summary_failed === true) {
+          // [local patch: P-052] The compaction ran but the summarizer wrote no
+          // summary. Report the failure, not "nothing yet".
+          notify(t("Compaction failed"), { tone: "error" });
+        } else {
+          notify(t("Nothing to compact yet"));
+        }
+      } catch {
+        notify(t("Compaction failed"), { tone: "error" });
+      }
+    })();
+  }, [state.sessionId, t]);
+
+  // [local patch: P-056] 压缩记录上的"重试"跑完之后重新拉一次会话：后端会把
+  // 这次压缩落成一条新的 system 记录，只有重新读取消息列表才会出现在对话流里。
+  const handleCompactionRetried = useCallback(() => {
+    const sessionId = state.sessionId;
+    if (!sessionId) return;
+    void loadSession(sessionId, { revalidate: true });
+  }, [loadSession, state.sessionId]);
 
   const resourceReuse = useResourceReusePolicy(state.sessionKey || "draft", state.messages[0]?.id);
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBase[]>([]);
@@ -1183,6 +1238,13 @@ export default function ChatWorkspace() {
     () => buildChatOutline(state.messages, state.selectedBranches),
     [state.messages, state.selectedBranches],
   );
+  // [local patch: P-031 fix] 列表自己维护一段连续窗口。这里只把"要跳到哪一行"
+  // 交给它：目标在窗口外时，列表以目标为中心开窗再滚动，不再把整段历史
+  // 设成 Infinity 留在文档里。
+  const [jumpTarget, setJumpTarget] = useState<{ key: string; nonce: number } | null>(null);
+  useEffect(() => {
+    setJumpTarget(null);
+  }, [state.sessionId]);
   /** Bring a question back on screen and mark where the user landed. */
   const jumpToTurn = useCallback(
     (key: string) => {
@@ -1193,7 +1255,12 @@ export default function ChatWorkspace() {
         // Release the streaming pin: otherwise the next content delta snaps
         // the reader straight back to the bottom they just left.
         shouldAutoScrollRef.current = false;
+        return;
       }
+      // 目标行在窗口之外（被收起）。交给列表开一个以目标为中心的窗口，
+      // DOM 提交后由列表完成滚动；这里不再把行预算设成 Infinity。
+      setJumpTarget({ key, nonce: Date.now() });
+      shouldAutoScrollRef.current = false;
     },
     [messagesContainerRef, shouldAutoScrollRef],
   );
@@ -2375,6 +2442,42 @@ export default function ChatWorkspace() {
     resendLastMessage();
   }, [resendLastMessage]);
 
+  // [local patch: P-017] Stable identities for the handlers handed to the
+  // memoised ChatMessageList. These were inline arrows, recreated on every
+  // streamed delta, which invalidated every memoised AssistantMessage row.
+  const handleOpenConsultation = useCallback(
+    (events: StreamEvent[]) => {
+      const meta = events[0]?.metadata ?? {};
+      const key = String(meta.turn_id || meta.call_id || meta.trace_id || "");
+      if (key) viewerPanelRef.current?.openSubagentTab(
+        key, String(meta.subagent_name || t("Subagent")), events, true,
+      );
+    },
+    [t],
+  );
+
+  const handleChallengeMasteryQuestion = useCallback(
+    (questionId: string) => handleSend(t('Please review assessment {{questionId}} against its original source evidence. If it is unsupported, invalidate it and recompute learning state. Do not grant mastery merely because I challenged it.', { questionId })),
+    [handleSend, t],
+  );
+
+  const handleLoadMessageTrace = useCallback(
+    (messageId: number) =>
+      state.sessionId
+        ? loadMessageTrace(state.sessionId, messageId)
+        : Promise.resolve(),
+    [state.sessionId, loadMessageTrace],
+  );
+
+  const handleReleaseMessageTrace = useCallback(
+    (messageId: number) => {
+      if (state.sessionId) {
+        releaseMessageTrace(state.sessionId, messageId);
+      }
+    },
+    [state.sessionId, releaseMessageTrace],
+  );
+
   const handleToggleKB = useCallback(
     (name: string) => {
       const current = state.knowledgeBases;
@@ -2596,6 +2699,93 @@ export default function ChatWorkspace() {
     downloadChatMarkdown(state.messages, { title });
   }, [state.messages]);
 
+  // [local patch: P-025-1] The composer's "ask an agent" handler was an inline
+  // arrow in the memoised ChatComposer's props. Any parent state update (a
+  // streamed delta, a picker toggle) produced a new function and invalidated
+  // the whole memoised composer. Body is copied verbatim from the old arrow;
+  // every dependency is a setter or an already-stable callback, so the
+  // identity only changes when the underlying selection logic changes.
+  const handleSelectAgentFromComposer = useCallback(
+    (name: string | null) => {
+      if (name) {
+        setSelectedPartnerGroup(null);
+        setSelectedPartner(null);
+        setAnswerBy(null);
+      }
+      handleSelectAgent(name);
+    },
+    [handleSelectAgent, setAnswerBy, setSelectedPartner, setSelectedPartnerGroup],
+  );
+
+  // [local patch: P-025-2] Same for the LLM-options refresh prop: the old
+  // inline arrow changed on every render. Identical call, stable identity —
+  // `refreshLLMOptions` is the hook's own callback.
+  const handleRefreshLLMOptions = useCallback(() => {
+    void refreshLLMOptions({ force: true });
+  }, [refreshLLMOptions]);
+
+  // [local patch: P-025-3] One shared callback for the per-session draft task
+  // ids, previously written twice as an inline arrow (composer + viewer
+  // panel). Both memoised children now receive the same stable function.
+  // Depends only on the session key it writes under, so switching sessions
+  // rebuilds it and no stale key can be captured.
+  const handleDraftTaskIdsChange = useCallback(
+    (ids: string[]) => {
+      setDraftTaskSelections((value) => ({ ...value, [state.sessionKey]: ids }));
+    },
+    [state.sessionKey],
+  );
+
+  // [local patch: P-025-4] Viewer-panel close / auto-open were inline arrows
+  // in the memoised SessionViewerPanel's props. Both simply delegate to the
+  // already-stable `setViewerOpen`; same calls, stable identities.
+  const handleViewerClose = useCallback(() => setViewerOpen(false), [setViewerOpen]);
+  const handleViewerAutoOpen = useCallback(() => setViewerOpen(true), [setViewerOpen]);
+
+  // [local patch: P-025-5] The composer header/footer are React elements built
+  // in the render body. Even though their contents are unchanged, a new
+  // element reference defeats ChatComposer's memo on every parent update.
+  // Dependencies are exactly the values the JSX reads; when a retry or the
+  // queued list actually changes, the element is rebuilt as before.
+  const composerInputHeader = useMemo(
+    () =>
+      retrying ? (
+        <div className="flex items-center gap-2 px-4 pt-3 text-[12.5px]">
+          <RotateCcw
+            size={13}
+            strokeWidth={1.8}
+            aria-hidden="true"
+            className="shrink-0 text-[var(--muted-foreground)]"
+          />
+          <span className="shrink-0 font-medium text-[var(--foreground)]">
+            {t("Retrying this turn")}
+          </span>
+          <span className="min-w-0 flex-1 truncate text-[var(--muted-foreground)]">
+            {t("The earlier attempt stays as a version you can switch back to.")}
+          </span>
+          <button
+            type="button"
+            aria-label={t("Cancel retry")}
+            onClick={() => setRetryingTurn(null)}
+            className="-mr-1 inline-flex size-5 shrink-0 items-center justify-center rounded-md text-[var(--muted-foreground)] transition hover:bg-[var(--muted)] hover:text-[var(--foreground)]"
+          >
+            <X size={12} />
+          </button>
+        </div>
+      ) : undefined,
+    [retrying, t],
+  );
+  const composerInputFooter = useMemo(
+    () => (
+      <QueuedMessages
+        messages={state.queuedMessages}
+        isStreaming={state.isStreaming}
+        onWithdraw={withdrawQueuedMessage}
+      />
+    ),
+    [state.queuedMessages, state.isStreaming, withdrawQueuedMessage],
+  );
+
   return (
     <ResourceReuseContext.Provider value={resourceReuse}>
     <QuizFollowupProvider>
@@ -2816,56 +3006,44 @@ export default function ChatWorkspace() {
                       data-chat-column="true"
                       className="mx-auto w-full max-w-[960px] space-y-9 px-6"
                     >
-                      <ChatMessageList
-                        messages={state.messages}
-                        isStreaming={state.isStreaming}
-                        sessionId={state.sessionId}
-                        language={state.language}
-                        onCopyAssistantMessage={copyAssistantMessage}
-                        onRegenerateMessage={handleRegenerateMessage}
-                        canResendLastTurn={state.lastTurnFailed}
-                        onResendLastTurn={handleResendMessage}
-                        onRetryTurn={handleRetryTurn}
-                        onConfirmOutline={handleConfirmOutline}
-                        onPreviewAttachment={handlePreviewMessageAttachment}
-                        onOpenConsultation={(events) => {
-                          const meta = events[0]?.metadata ?? {};
-                          const key = String(meta.turn_id || meta.call_id || meta.trace_id || "");
-                          if (key) viewerPanelRef.current?.openSubagentTab(
-                            key, String(meta.subagent_name || t("Subagent")), events, true,
-                          );
-                        }}
-                        onDeleteTurn={handleDeleteTurn}
-                        onDiscardFailedSubmission={discardFailedSubmission}
-                        onRetryFailedSubmission={retryFailedSubmission}
-                        selectedBranches={state.selectedBranches}
-                        onEditMessage={editMessage}
-                        onSwitchBranch={switchBranch}
-                        onSubmitUserReply={submitUserReply}
-                        onAnswerMasteryQuestion={answerMasteryQuestion}
-                        onSkipMasteryQuestion={skipMasteryQuestion}
-                        onChallengeMasteryQuestion={(questionId) => handleSend(t('Please review assessment {{questionId}} against its original source evidence. If it is unsupported, invalidate it and recompute learning state. Do not grant mastery merely because I challenged it.', { questionId }))}
-                        onLoadMessageTrace={(messageId) =>
-                          state.sessionId
-                            ? loadMessageTrace(state.sessionId, messageId)
-                            : Promise.resolve()
-                        }
-                        onReleaseMessageTrace={(messageId) => {
-                          if (state.sessionId) {
-                            releaseMessageTrace(state.sessionId, messageId);
+                        <ChatMessageList
+                          messages={state.messages}
+                          isStreaming={state.isStreaming}
+                          jumpTarget={jumpTarget}
+                          sessionId={state.sessionId}
+                          language={state.language}
+                          onCopyAssistantMessage={copyAssistantMessage}
+                          onRegenerateMessage={handleRegenerateMessage}
+                          canResendLastTurn={state.lastTurnFailed}
+                          onResendLastTurn={handleResendMessage}
+                          onRetryTurn={handleRetryTurn}
+                          onConfirmOutline={handleConfirmOutline}
+                          onPreviewAttachment={handlePreviewMessageAttachment}
+                          onOpenConsultation={handleOpenConsultation}
+                          onDeleteTurn={handleDeleteTurn}
+                          onDiscardFailedSubmission={discardFailedSubmission}
+                          onRetryFailedSubmission={retryFailedSubmission}
+                          selectedBranches={state.selectedBranches}
+                          onEditMessage={editMessage}
+                          onSwitchBranch={switchBranch}
+                          onSubmitUserReply={submitUserReply}
+                          onAnswerMasteryQuestion={answerMasteryQuestion}
+                          onSkipMasteryQuestion={skipMasteryQuestion}
+                          onChallengeMasteryQuestion={handleChallengeMasteryQuestion}
+                          onLoadMessageTrace={handleLoadMessageTrace}
+                          onReleaseMessageTrace={handleReleaseMessageTrace}
+                          availableKbNames={
+                            knowledgeBasesLoaded ? availableKbNames : undefined
                           }
-                        }}
-                        availableKbNames={
-                          knowledgeBasesLoaded ? availableKbNames : undefined
-                        }
-                        kbDisplayNames={
-                          knowledgeBasesLoaded ? kbDisplayNames : undefined
-                        }
-                        threadsByMessageId={threadsByMessageId}
-                        onOpenThread={openMessageThread}
-                        onDeleteThread={deleteMessageThread}
-                        onDetachThread={detachMessageThread}
-                      />
+                          kbDisplayNames={
+                            knowledgeBasesLoaded ? kbDisplayNames : undefined
+                          }
+                          threadsByMessageId={threadsByMessageId}
+                          onOpenThread={openMessageThread}
+                          onDeleteThread={deleteMessageThread}
+                          onDetachThread={detachMessageThread}
+                          onCompactionRetried={handleCompactionRetried}
+                        />
                       <div
                         ref={messagesEndRef}
                         className="h-px w-full shrink-0"
@@ -2959,7 +3137,7 @@ export default function ChatWorkspace() {
                 knowledgeBases={kbOptions}
                 connectedAgents={agentOptions}
                 selectedAgent={selectedPartnerGroup || selectedPartner ? null : selectedAgent}
-                onSelectAgent={(name) => { if (name) { setSelectedPartnerGroup(null); setSelectedPartner(null); setAnswerBy(null); } handleSelectAgent(name); }}
+                onSelectAgent={handleSelectAgentFromComposer}
         selectedPartnerGroup={selectedPartnerGroup}
         onSelectPartnerGroup={handleSelectPartnerGroup}
         answerBy={answerBy}
@@ -2973,9 +3151,7 @@ export default function ChatWorkspace() {
                 llmSelection={state.llmSelection}
                 llmOptionsLoading={llmOptionsLoading}
                 llmOptionsError={llmOptionsError}
-                onRefreshLLMOptions={() =>
-                  void refreshLLMOptions({ force: true })
-                }
+                onRefreshLLMOptions={handleRefreshLLMOptions}
                 contextBudget={contextBudget}
                 selectedBookReferences={selectedBookReferences}
                 selectedReadingReferences={selectedReadingReferences}
@@ -2999,7 +3175,7 @@ export default function ChatWorkspace() {
                 onSelectLLM={setLLMSelection}
                 taskSessionId={state.sessionId}
                 draftTaskIds={draftTaskIds}
-                onDraftTaskIdsChange={ids => setDraftTaskSelections(value => ({ ...value, [state.sessionKey]: ids }))}
+                onDraftTaskIdsChange={handleDraftTaskIdsChange}
                 onTasksLinked={ensureActivityPanelOpen}
                 onSelectNotebookPicker={handleSelectNotebookPicker}
                 onSelectBookPicker={handleSelectBookPicker}
@@ -3021,6 +3197,7 @@ export default function ChatWorkspace() {
                 )?.label ?? "English"}
                 replyLanguageDisabled={replyLanguageSavingKey === state.sessionKey || state.isStreaming}
                 onReplyLanguageChange={handleReplyLanguageChange}
+                onCompact={handleCompact}
                 resourceCatalog={resourceCatalog}
                 resourceSelection={state.resourceSelection}
                 onResourceSelectionChange={setResourceSelection}
@@ -3048,39 +3225,8 @@ export default function ChatWorkspace() {
                 prefillInputRef={prefillInputRef}
                 focusInputRef={focusComposerRef}
                 queueWhileStreaming
-                inputHeader={
-                  retrying ? (
-                    <div className="flex items-center gap-2 px-4 pt-3 text-[12.5px]">
-                      <RotateCcw
-                        size={13}
-                        strokeWidth={1.8}
-                        aria-hidden="true"
-                        className="shrink-0 text-[var(--muted-foreground)]"
-                      />
-                      <span className="shrink-0 font-medium text-[var(--foreground)]">
-                        {t("Retrying this turn")}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate text-[var(--muted-foreground)]">
-                        {t("The earlier attempt stays as a version you can switch back to.")}
-                      </span>
-                      <button
-                        type="button"
-                        aria-label={t("Cancel retry")}
-                        onClick={() => setRetryingTurn(null)}
-                        className="-mr-1 inline-flex size-5 shrink-0 items-center justify-center rounded-md text-[var(--muted-foreground)] transition hover:bg-[var(--muted)] hover:text-[var(--foreground)]"
-                      >
-                        <X size={12} />
-                      </button>
-                    </div>
-                  ) : undefined
-                }
-                inputFooter={
-                  <QueuedMessages
-                    messages={state.queuedMessages}
-                    isStreaming={state.isStreaming}
-                    onWithdraw={withdrawQueuedMessage}
-                  />
-                }
+                inputHeader={composerInputHeader}
+                inputFooter={composerInputFooter}
                 inputPlaceholder={askHint || undefined}
                 inputPlaceholderCompletion={askHint}
               />
@@ -3156,7 +3302,7 @@ export default function ChatWorkspace() {
             />
             <SessionViewerPanel
               taskDraftIds={draftTaskIds}
-              onTaskDraftChange={ids => setDraftTaskSelections(value => ({ ...value, [state.sessionKey]: ids }))}
+              onTaskDraftChange={handleDraftTaskIdsChange}
               ref={viewerPanelRef}
               open={viewerPanelOpen && previewSource === null}
               sessionId={state.sessionId}
@@ -3169,8 +3315,8 @@ export default function ChatWorkspace() {
               agents={agentOptions}
               activity={sessionActivity}
               configSection={capabilityConfigSection}
-              onClose={() => setViewerOpen(false)}
-              onAutoOpen={() => setViewerOpen(true)}
+              onClose={handleViewerClose}
+              onAutoOpen={handleViewerAutoOpen}
             />
           </div>
         </div>
@@ -3236,17 +3382,27 @@ function SubagentTabWatcher({
   messages: { events?: StreamEvent[] }[];
   viewerPanelRef: React.MutableRefObject<SessionViewerPanelHandle | null>;
 }) {
+  // [local patch: P-025-6] This effect ran on every streamed delta: each call
+  // to `openSubagentTab` replaces a tab object and calls setTabs in the viewer,
+  // re-rendering the whole panel even when no subagent event changed. Guard on
+  // the identity of the subagent events themselves — identical input now does
+  // not repeat the imperative calls. New events (appended by the stream) are
+  // new objects, so live refresh behaves exactly as before. The grouping walk
+  // stays because it is what produces that comparison list.
+  const lastSubagentEventsRef = useRef<StreamEvent[] | null>(null);
   useEffect(() => {
     // Group by turn so all of one turn's consults (DeepTutor may ask the agent
     // several questions in a row, each its own tool call) land in one tab as a
     // single running dialogue; fall back to the call id when no turn is set.
     const groups = new Map<string, { label: string; events: StreamEvent[] }>();
+    const flatSubagentEvents: StreamEvent[] = [];
     for (const msg of messages) {
       for (const ev of msg.events ?? []) {
         const meta = (ev.metadata ?? {}) as Record<string, unknown>;
         if (meta.trace_kind !== "subagent_event") continue;
         const key = String(meta.turn_id || meta.call_id || meta.trace_id || "");
         if (!key) continue;
+        flatSubagentEvents.push(ev);
         const existing = groups.get(key);
         const label = String(
           meta.subagent_name || existing?.label || "Subagent",
@@ -3259,6 +3415,15 @@ function SubagentTabWatcher({
         }
       }
     }
+    const previous = lastSubagentEventsRef.current;
+    if (
+      previous &&
+      previous.length === flatSubagentEvents.length &&
+      previous.every((event, index) => event === flatSubagentEvents[index])
+    ) {
+      return;
+    }
+    lastSubagentEventsRef.current = flatSubagentEvents;
     for (const [key, group] of groups) {
       viewerPanelRef.current?.openSubagentTab(key, group.label, group.events);
     }

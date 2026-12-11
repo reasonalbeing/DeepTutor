@@ -364,6 +364,26 @@ export function ReadingCompanion({
     [],
   );
 
+  // [local patch: P-017] Stable identities for the handlers handed to the
+  // memoised ChatMessageList. Inline arrows here were recreated on every
+  // streamed delta, invalidating every memoised AssistantMessage row.
+  const handleLoadMessageTrace = useCallback(
+    (messageId: number) =>
+      state.sessionId
+        ? loadMessageTrace(state.sessionId, messageId)
+        : Promise.resolve(),
+    [state.sessionId, loadMessageTrace],
+  );
+
+  const handleReleaseMessageTrace = useCallback(
+    (messageId: number) => {
+      if (state.sessionId) {
+        releaseMessageTrace(state.sessionId, messageId);
+      }
+    },
+    [state.sessionId, releaseMessageTrace],
+  );
+
   return (
     <aside className="dt-reading-companion absolute inset-y-0 right-0 z-30 flex w-[min(420px,100%)] min-h-0 min-w-0 flex-col bg-[var(--card)] shadow-[-18px_0_42px_rgba(0,0,0,.12)] dark:bg-[var(--background)] xl:static xl:row-span-2 xl:row-start-1 xl:w-auto xl:shadow-none xl:[grid-column:-2/-1]">
       {head}
@@ -461,16 +481,8 @@ export function ReadingCompanion({
             onSubmitUserReply={submitUserReply}
             onConfirmOutline={confirmResearchOutline}
             onPreviewAttachment={handlePreviewMessageAttachment}
-            onLoadMessageTrace={(messageId) =>
-              state.sessionId
-                ? loadMessageTrace(state.sessionId, messageId)
-                : Promise.resolve()
-            }
-            onReleaseMessageTrace={(messageId) => {
-              if (state.sessionId) {
-                releaseMessageTrace(state.sessionId, messageId);
-              }
-            }}
+            onLoadMessageTrace={handleLoadMessageTrace}
+            onReleaseMessageTrace={handleReleaseMessageTrace}
             showModeBadge={false}
           />
         ) : hasCards ? null : (

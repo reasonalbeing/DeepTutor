@@ -13,9 +13,11 @@ from deeptutor.learning.models import (
     KnowledgePoint,
     KnowledgeType,
     LearningModule,
+    LearningSection,
     TopicSource,
     TopicSourceKind,
 )
+from deeptutor.learning.teaching_plan import build_plan
 from deeptutor.services.llm import complete
 from deeptutor.utils.json_parser import parse_json_response
 
@@ -29,10 +31,11 @@ _MAX_SOURCE_TOTAL = 24_000
 #: Regions in a generated route when the material does not argue for more.
 DEFAULT_MODULE_LIMIT = 8
 #: The ceiling, however much material there is. Past this a route stops being
-#: a route and becomes a table of contents.
+#: a route and becomes a table of contents. Chapters keep this bound; sections
+#: inside a chapter and knowledge points inside a section are unbounded — a
+#: knowledge point is one independently teachable/assessable unit, so the count
+#: follows the subject rather than a quota.
 MAX_MODULE_LIMIT = 20
-#: Waypoints one region may hold. A strict caller that exceeds it is told.
-_MAX_OBJECTIVES_PER_MODULE = 7
 #: Documents named per knowledge base when handing the model its inventory.
 #: A route has to be able to *account for* every file, which means seeing the
 #: list — but a 400-document library would otherwise crowd out the excerpts.
@@ -279,6 +282,10 @@ _MODULE_OBJECTIVE_KEYS = ("objective", "goal", "purpose", "summary", "descriptio
 #: One sentence. Long enough to state a purpose, short enough that a whole
 #: outline's worth of them still fits beside the map.
 _MAX_MODULE_OBJECTIVE = 300
+#: Keys that name the knowledge points nested under a section (or a legacy
+#: module). Real model output varies; read the meaning, not the exact key.
+_KP_LIST_KEYS = ("knowledge_points", "objectives", "points", "waypoints")
+_SECTION_NAME_KEYS = ("name", "title", "section", "label")
 
 
 def _module_objective(raw_module: dict[str, Any]) -> str:
@@ -305,6 +312,55 @@ def _new_entity_id(prefix: str, reserved: set[str]) -> str:
             return candidate
 
 
+def _raw_section_entries(
+    raw_module: dict[str, Any],
+) -> list[tuple[str, list[Any], str]] | None:
+    """The module's sections, or ``None`` for the legacy flat two-level shape.
+
+    Returns ``(name, knowledge points, requested id)`` per section. A section
+    is organisation only, so a section with no usable waypoint is dropped rather
+    than inventing a heading over nothing. ``None`` means the model (or an older
+    outline) gave a flat ``knowledge_points`` list, which stays a valid
+    unsectioned module.
+    """
+    raw_sections = raw_module.get("sections")
+    if not isinstance(raw_sections, list) or not raw_sections:
+        return None
+    entries: list[tuple[str, list[Any], str]] = []
+    for index, raw_section in enumerate(raw_sections):
+        if not isinstance(raw_section, dict):
+            continue
+        name = ""
+        for key in _SECTION_NAME_KEYS:
+            value = raw_section.get(key)
+            if isinstance(value, str) and value.strip():
+                name = value.strip()[:200]
+                break
+        kps: list[Any] = []
+        for key in _KP_LIST_KEYS:
+            value = raw_section.get(key)
+            if isinstance(value, list):
+                kps = value
+                break
+        entries.append(
+            (
+                name or f"Section {index + 1}",
+                kps,
+                str(raw_section.get("id") or "").strip(),
+            )
+        )
+    return entries
+
+
+def _knowledge_points_of(raw_module: dict[str, Any]) -> list[Any] | None:
+    """Flat legacy waypoint list, used only when the module declares no sections."""
+    for key in _KP_LIST_KEYS:
+        value = raw_module.get(key)
+        if isinstance(value, list):
+            return value
+    return None
+
+
 def materialize_modules(
     path_id: str,
     raw_modules: list[dict[str, Any]],
@@ -312,9 +368,13 @@ def materialize_modules(
     strict: bool = False,
     existing_module_ids: set[str] | None = None,
     existing_objective_ids: set[str] | None = None,
-    existing_objective_counts: dict[str, int] | None = None,
+    existing_section_ids: set[str] | None = None,
     discarded_modules: list[dict[str, Any]] | None = None,
     module_limit: int = DEFAULT_MODULE_LIMIT,
+    # [local patch: P-055] Side channels for model-authored teaching plans,
+    # keyed by the materialized id so the draft needs no index alignment.
+    point_plans: dict[str, Any] | None = None,
+    module_plans: dict[str, Any] | None = None,
 ) -> list[LearningModule]:
     """Validate and normalize a route while keeping existing entity identity.
 
@@ -328,12 +388,14 @@ def materialize_modules(
     holds fourteen documents cannot be covered by eight regions, and the old
     fixed cap is why generated routes stopped part-way through a library.
 
+    A chapter may hold any number of sections and a section any number of
+    knowledge points. Both are organisation; the only capped unit is the
+    chapter itself. The old seven-waypoints-per-region budget is gone, because
+    it is exactly what made a model cram several objectives into one point.
+
     Position is presentation state, not identity. Existing ids are accepted
     only when the caller proves they belong to this topic; every new entity gets
     a collision-proof id so a deleted objective's evidence can never be reused.
-
-    An existing region may retain its stored waypoint count when that exceeds
-    the generation limit. This edit budget does not apply to new regions.
     """
     cap = max(1, min(int(module_limit or DEFAULT_MODULE_LIMIT), MAX_MODULE_LIMIT))
     if strict and len(raw_modules) > cap:
@@ -343,15 +405,65 @@ def materialize_modules(
 
     allowed_modules = set(existing_module_ids or ())
     allowed_objectives = set(existing_objective_ids or ())
+    allowed_sections = set(existing_section_ids or ())
     reserved_modules = set(allowed_modules)
     reserved_objectives = set(allowed_objectives)
+    reserved_sections = set(allowed_sections)
     used_modules: set[str] = set()
     used_objectives: set[str] = set()
+    used_sections: set[str] = set()
     modules: list[LearningModule] = []
 
     def record_discard(module_index: int, reason: str) -> None:
         if discarded_modules is not None:
             discarded_modules.append({"index": module_index + 1, "reason": reason})
+
+    def build_point(
+        raw_kp: Any,
+        *,
+        module_id: str,
+        section_id: str,
+        point_index: int,
+        where: str,
+    ) -> KnowledgePoint | None:
+        if not isinstance(raw_kp, dict):
+            if strict:
+                raise TopicGenerationError(f"{where} waypoint {point_index + 1} is invalid")
+            return None
+        name = str(raw_kp.get("name") or "").strip()[:200]
+        if len(name) < 2:
+            if strict:
+                raise TopicGenerationError(f"{where} waypoint {point_index + 1} needs a name")
+            return None
+        kp_type = str(raw_kp.get("type") or "concept").strip().lower()
+        if kp_type not in _ALLOWED_TYPES:
+            if strict:
+                raise TopicGenerationError(
+                    f"{where} waypoint {point_index + 1} has an invalid type"
+                )
+            kp_type = "concept"
+        requested_objective_id = str(raw_kp.get("id") or "").strip()
+        if (
+            requested_objective_id in allowed_objectives
+            and requested_objective_id not in used_objectives
+        ):
+            objective_id = requested_objective_id
+            used_objectives.add(objective_id)
+        elif existing_objective_ids is None:
+            objective_id = f"{module_id}_kp{point_index}"
+            reserved_objectives.add(objective_id)
+        else:
+            objective_id = _new_entity_id(f"{module_id}_kp", reserved_objectives)
+        point = KnowledgePoint(
+            id=objective_id,
+            name=name,
+            type=KnowledgeType(kp_type),
+            module_id=module_id,
+            section_id=section_id,
+        )
+        if point_plans is not None and isinstance(raw_kp.get("plan"), dict):
+            point_plans[point.id] = raw_kp["plan"]
+        return point
 
     for module_index, raw_module in enumerate(raw_modules[:cap]):
         if not isinstance(raw_module, dict):
@@ -375,68 +487,74 @@ def materialize_modules(
             reserved_modules.add(module_id)
         else:
             module_id = _new_entity_id(f"{path_id}_m", reserved_modules)
+        if module_plans is not None and isinstance(raw_module.get("plan"), dict):
+            module_plans[module_id] = raw_module["plan"]
         knowledge_points: list[KnowledgePoint] = []
-        raw_kps = raw_module.get("knowledge_points")
-        if not isinstance(raw_kps, list):
-            if strict:
+        sections: list[LearningSection] = []
+        raw_sections = _raw_section_entries(raw_module)
+        if raw_sections is None:
+            raw_kps = _knowledge_points_of(raw_module)
+            if not isinstance(raw_kps, list):
+                if strict:
+                    raise TopicGenerationError(
+                        f"Route region {module_index + 1} needs at least one waypoint"
+                    )
+                record_discard(module_index, "knowledge_points is not a list")
+                continue
+            if strict and not raw_kps:
                 raise TopicGenerationError(
                     f"Route region {module_index + 1} needs at least one waypoint"
                 )
-            record_discard(module_index, "knowledge_points is not a list")
-            continue
-        if strict and not raw_kps:
-            raise TopicGenerationError(
-                f"Route region {module_index + 1} needs at least one waypoint"
-            )
-        objective_limit = _MAX_OBJECTIVES_PER_MODULE
-        if module_id in allowed_modules and existing_objective_counts is not None:
-            objective_limit = max(objective_limit, existing_objective_counts.get(module_id, 0))
-        if strict and len(raw_kps) > objective_limit:
-            raise TopicGenerationError(
-                f"Route region {module_index + 1} may have at most "
-                f"{objective_limit} waypoints; it has {len(raw_kps)}"
-            )
-        for kp_index, raw_kp in enumerate(raw_kps[:objective_limit]):
-            if not isinstance(raw_kp, dict):
-                if strict:
-                    raise TopicGenerationError(
-                        f"Route region {module_index + 1} waypoint {kp_index + 1} is invalid"
-                    )
-                continue
-            name = str(raw_kp.get("name") or "").strip()[:200]
-            if len(name) < 2:
-                if strict:
-                    raise TopicGenerationError(
-                        f"Route region {module_index + 1} waypoint {kp_index + 1} needs a name"
-                    )
-                continue
-            kp_type = str(raw_kp.get("type") or "concept").strip().lower()
-            if kp_type not in _ALLOWED_TYPES:
-                if strict:
-                    raise TopicGenerationError(
-                        f"Route region {module_index + 1} waypoint {kp_index + 1} has an invalid type"
-                    )
-                kp_type = "concept"
-            requested_objective_id = str(raw_kp.get("id") or "").strip()
-            if (
-                requested_objective_id in allowed_objectives
-                and requested_objective_id not in used_objectives
-            ):
-                objective_id = requested_objective_id
-                used_objectives.add(objective_id)
-            elif existing_objective_ids is None:
-                objective_id = f"{module_id}_kp{kp_index}"
-                reserved_objectives.add(objective_id)
-            else:
-                objective_id = _new_entity_id(f"{module_id}_kp", reserved_objectives)
-            knowledge_points.append(
-                KnowledgePoint(
-                    id=objective_id,
-                    name=name,
-                    type=KnowledgeType(kp_type),
+            for kp_index, raw_kp in enumerate(raw_kps):
+                point = build_point(
+                    raw_kp,
                     module_id=module_id,
+                    section_id="",
+                    point_index=kp_index,
+                    where=f"Route region {module_index + 1}",
                 )
-            )
+                if point is not None:
+                    knowledge_points.append(point)
+        else:
+            point_index = 0
+            for section_index, (section_name, raw_kps, requested_section_id) in enumerate(
+                raw_sections
+            ):
+                if (
+                    requested_section_id in allowed_sections
+                    and requested_section_id not in used_sections
+                ):
+                    section_id = requested_section_id
+                else:
+                    section_id = f"{module_id}_s{section_index}"
+                    if section_id in reserved_sections:
+                        section_id = _new_entity_id(f"{module_id}_s", reserved_sections)
+                used_sections.add(section_id)
+                reserved_sections.add(section_id)
+                section_points: list[KnowledgePoint] = []
+                for kp_index, raw_kp in enumerate(raw_kps):
+                    point = build_point(
+                        raw_kp,
+                        module_id=module_id,
+                        section_id=section_id,
+                        point_index=point_index,
+                        where=(f"Route region {module_index + 1} section {section_index + 1}"),
+                    )
+                    point_index += 1
+                    if point is not None:
+                        section_points.append(point)
+                if not section_points:
+                    # A heading over nothing is not organisation; drop it rather
+                    # than render an empty section the learner cannot open.
+                    continue
+                sections.append(
+                    LearningSection(
+                        id=section_id,
+                        name=section_name,
+                        order=len(sections),
+                    )
+                )
+                knowledge_points.extend(section_points)
         if knowledge_points:
             modules.append(
                 LearningModule(
@@ -445,6 +563,7 @@ def materialize_modules(
                     order=len(modules),
                     pass_threshold=0.7,
                     objective=module_objective,
+                    sections=sections,
                     knowledge_points=knowledge_points,
                 )
             )
@@ -562,12 +681,18 @@ async def generate_topic_draft(
     if not isinstance(raw_modules, list):
         raise TopicGenerationError("The generated route has no module list")
     discarded_modules: list[dict[str, Any]] = []
+    # [local patch: P-055] The same call also authors the teaching plan; the
+    # side channels key it by the ids materialization just assigned.
+    point_plans: dict[str, Any] = {}
+    module_plans: dict[str, Any] = {}
     try:
         modules = materialize_modules(
             "draft",
             raw_modules,
             discarded_modules=discarded_modules,
             module_limit=module_limit,
+            point_plans=point_plans,
+            module_plans=module_plans,
         )
     finally:
         if discarded_modules:
@@ -578,9 +703,13 @@ async def generate_topic_draft(
                     f"region {item['index']}: {item['reason']}" for item in discarded_modules
                 ),
             )
+    teaching_plan = build_plan(data.get("plan"), module_plans, point_plans)
     return {
         "description": str(data.get("description") or "").strip()[:500],
         "modules": [module.model_dump(mode="json") for module in modules],
+        "teaching_plan": (
+            teaching_plan.model_dump(mode="json") if teaching_plan is not None else None
+        ),
         "sources": [source.model_dump(mode="json") for source in grounded_sources],
         "discarded_module_count": len(discarded_modules),
         "discarded_modules": discarded_modules,

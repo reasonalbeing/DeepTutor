@@ -9,8 +9,11 @@ import pytest
 
 from deeptutor.capabilities.mastery.history import project_mastery_replay
 from deeptutor.capabilities.mastery.memory import MasteryContextBuilder
+from deeptutor.core.stream import StreamEventType
+from deeptutor.services.llm.types import StreamOutcome
 from deeptutor.services.session.context_builder import (
     ContextBuilder,
+    MemoryTruncated,
     _ContextSummaryAgent,
     count_tokens,
 )
@@ -30,6 +33,23 @@ def fresh_truncation_backoff():
     memory_module._truncation_backoff.clear()
     yield
     memory_module._truncation_backoff.clear()
+
+
+@pytest.fixture(autouse=True)
+def stub_context_summary_task_model(monkeypatch):
+    """P-060 routes compaction through the strict background task model.
+
+    The tests here stub the provider stream, so they only need a synthetic task
+    config; requiring installation-local model settings would test the resolver,
+    not this builder.
+    """
+    from contextlib import contextmanager
+
+    @contextmanager
+    def scope(_kind):
+        yield SimpleNamespace(model="task-summary", provider_name="stub", max_tokens=8192)
+
+    monkeypatch.setattr("deeptutor.services.session.context_builder.strict_task_llm_scope", scope)
 
 
 def records(n=8, padding=2000):
@@ -77,6 +97,59 @@ def records(n=8, padding=2000):
     return result
 
 
+def records_with_workspace_listing(n=4, padding=2000, entries=140):
+    """Add a successful workspace_list tool round to each exchange.
+
+    The listing is navigation data, not learner evidence. It is the one large
+    category the compact retry may omit while every archive group and every
+    learner/tutor/source message stays in the summary source.
+    """
+    rows = records(n=n, padding=padding)
+    for index, row in enumerate(rows):
+        if row["role"] != "assistant" or "metadata" not in row:
+            continue
+        exchange = index // 2
+        messages = row["metadata"]["model_turn"]["messages"]
+        page = {
+            "entries": [
+                {
+                    "path": f"course-{exchange}/page-{exchange}-{item}.md",
+                    "name": f"page-{exchange}-{item}.md",
+                    "kind": "file",
+                    "size_bytes": 1000 + item,
+                    "modified_at": 1700000000 + item,
+                }
+                for item in range(entries)
+            ],
+            "scanned_entries": entries,
+            "truncated": False,
+        }
+        messages.insert(
+            -1,
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"ls-{exchange}",
+                        "type": "function",
+                        "function": {"name": "workspace_list", "arguments": '{"path":"."}'},
+                    }
+                ],
+            },
+        )
+        messages.insert(
+            -1,
+            {
+                "role": "tool",
+                "tool_call_id": f"ls-{exchange}",
+                "name": "workspace_list",
+                "content": json.dumps(page, ensure_ascii=False),
+            },
+        )
+    return rows
+
+
 def store_for(rows, summary="", watermark=0):
     store = MagicMock()
     store.get_session = AsyncMock(
@@ -85,6 +158,19 @@ def store_for(rows, summary="", watermark=0):
     store.get_messages_for_context = AsyncMock(return_value=rows)
     store.update_summary = AsyncMock()
     return store
+
+
+def event_collector():
+    events = []
+
+    async def collect(event):
+        events.append(event)
+
+    return events, collect
+
+
+def summarize_events(events):
+    return [event for event in events if getattr(event, "stage", "") == "summarize_context"]
 
 
 def memory(ids):
@@ -121,17 +207,21 @@ def test_runtime_replacements_do_not_consume_learning_history_or_mutate_archive(
 
 @pytest.mark.asyncio
 async def test_large_window_does_not_postpone_tutoring_compaction_and_recent_pairs_stay_full():
-    rows = records()
+    # P-049: mastery inherits the unified plan; the cap is 262144, not the old
+    # 20K override. Size this fixture above the window-derived budget below so
+    # normal large-window scheduling still compacts once.
+    rows = records(n=8, padding=10000)
     original = deepcopy(rows)
     store = store_for(rows)
     builder = MasteryContextBuilder(store)
     builder._summarize = AsyncMock(return_value=(memory(["hs-tutor-2"]), []))
     config = SimpleNamespace(model="gpt-6.1-sol", context_window=272000, max_tokens=8192)
-    assert ContextBuilder(store)._history_budget(config) > 80000
+    unified_budget = ContextBuilder(store)._history_budget(config)
+    assert 20000 < unified_budget <= 262144
     built = await builder.build(session_id="s", llm_config=config, language="hu")
     builder._summarize.assert_awaited_once()
     store.update_summary.assert_awaited_once()
-    assert built.budget <= 20000
+    assert built.budget == unified_budget
     assert rows[-1]["metadata"]["model_turn"]["messages"] == built.model_history[-4:]
     assert rows == original
     assert "I confuse A with B" in built.history_sources["hs-tutor-2"]
@@ -246,7 +336,10 @@ async def test_complete_json_near_budget_is_not_cut_as_an_incomplete_sentence(mo
 
 
 @pytest.mark.asyncio
-async def test_provider_truncated_memory_never_advances_watermark_even_if_json_parses(monkeypatch):
+async def test_complete_json_memory_advances_watermark_even_when_provider_reports_length(
+    monkeypatch,
+):
+    """P-061: a complete, valid object is not rejected on the finish marker alone."""
     from deeptutor.capabilities.mastery.memory import archive_id
     from deeptutor.services.session.model_history import history_groups
 
@@ -257,13 +350,71 @@ async def test_provider_truncated_memory_never_advances_watermark_even_if_json_p
     monkeypatch.setattr(_ContextSummaryAgent, "stream_llm", stream)
     store = store_for(records())
     builder = MasteryContextBuilder(store)
+    # A 40K window keeps this fixture above the unified history plan, so the
+    # test exercises compaction without generating a 262K-token transcript.
     result = await builder.build(
         session_id="s",
-        llm_config=SimpleNamespace(model="gpt-6.1-sol", context_window=272000, max_tokens=8192),
+        llm_config=SimpleNamespace(model="gpt-6.1-sol", context_window=40000, max_tokens=8192),
     )
-    store.update_summary.assert_not_awaited()
+    store.update_summary.assert_awaited_once()
+    assert result.compacted is True
     assert result.token_count <= result.budget
     assert "example 0 failed" in json.dumps(result.history_sources)
+
+
+@pytest.mark.parametrize("finish", ["length", "max_tokens", "max_output_tokens"])
+def test_complete_memory_json_is_accepted_despite_a_truncation_finish_marker(finish):
+    builder = MasteryContextBuilder(MagicMock())
+    outcome = StreamOutcome(finish_reason=finish)
+    summary = memory(["hs-tutor-2"])
+
+    assert builder._finalize_summary(summary, 4096, outcome) == summary
+    assert outcome.truncated is False
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        memory(["hs-tutor-2"])[:-1],
+        memory(["hs-tutor-2"]) + "\nprose after the object",
+        "not JSON",
+        json.dumps({"version": 1, "covered_archive_ids": ["hs-tutor-2"]}),
+        json.dumps(
+            {
+                "version": 1,
+                "covered_archive_ids": ["hs-tutor-2"],
+                "learner_state": [{"note": "   ", "archive_ids": ["hs-tutor-2"]}],
+                "preferences": [],
+                "open_items": [],
+                "teaching_history": [],
+                "source_anchors": [],
+            }
+        ),
+        json.dumps(
+            {
+                "version": 2,
+                "covered_archive_ids": ["hs-tutor-2"],
+                "learner_state": [],
+                "preferences": [],
+                "open_items": [],
+                "teaching_history": [],
+                "source_anchors": [],
+            }
+        ),
+    ],
+)
+def test_truncated_incomplete_memory_is_still_rejected(invalid):
+    builder = MasteryContextBuilder(MagicMock())
+    with pytest.raises(MemoryTruncated):
+        builder._finalize_summary(invalid, 4096, StreamOutcome(finish_reason="length"))
+
+
+def test_non_truncated_summary_is_returned_unchanged():
+    builder = MasteryContextBuilder(MagicMock())
+    outcome = StreamOutcome(finish_reason="stop")
+
+    assert builder._finalize_summary("not even JSON", 4096, outcome) == "not even JSON"
+    assert outcome.finish_reason == "stop"
 
 
 @pytest.mark.asyncio
@@ -278,6 +429,48 @@ async def test_complete_memory_still_has_a_hard_retained_size_limit(monkeypatch)
     monkeypatch.setattr(_ContextSummaryAgent, "stream_llm", stream)
     builder = MasteryContextBuilder(store_for(records(1, 1)))
     with pytest.raises(ValueError, match="exceeded its retained budget"):
+        await builder._summarize(
+            session_id="s",
+            language="hu",
+            source_text="original",
+            summary_budget=4096,
+            replay_request={"rows": records(1, 1)},
+        )
+
+
+@pytest.mark.asyncio
+async def test_truncated_complete_memory_still_fails_the_retained_size_gate(monkeypatch):
+    """P-061 only skips the finish marker; the hard size gate still applies."""
+    data = json.loads(memory(["hs-tutor-2"]))
+    data["learner_state"][0]["note"] = "membrán " * 5000
+
+    async def stream(_self, **kwargs):
+        kwargs["outcome"].finish_reason = "max_tokens"
+        yield json.dumps(data, ensure_ascii=False)
+
+    monkeypatch.setattr(_ContextSummaryAgent, "stream_llm", stream)
+    builder = MasteryContextBuilder(store_for(records(1, 1)))
+    with pytest.raises(ValueError, match="exceeded its retained budget"):
+        await builder._summarize(
+            session_id="s",
+            language="hu",
+            source_text="original",
+            summary_budget=4096,
+            replay_request={"rows": records(1, 1)},
+        )
+
+
+@pytest.mark.asyncio
+async def test_truncated_complete_memory_still_fails_archive_coverage(monkeypatch):
+    """P-061 accepts only structure; the existing coverage validator still runs."""
+
+    async def stream(_self, **kwargs):
+        kwargs["outcome"].finish_reason = "max_tokens"
+        yield memory(["hs-tutor-999"])
+
+    monkeypatch.setattr(_ContextSummaryAgent, "stream_llm", stream)
+    builder = MasteryContextBuilder(store_for(records(1, 1)))
+    with pytest.raises(ValueError, match="omitted or invented an archived exchange"):
         await builder._summarize(
             session_id="s",
             language="hu",
@@ -343,7 +536,9 @@ async def test_actual_store_recall_does_not_expose_sibling_branch(tmp_path):
 
 @pytest.mark.asyncio
 async def test_one_oversized_exchange_uses_exact_recall_without_cutting_tool_pairs():
-    rows = records(n=1, padding=40000)
+    # P-049: the unified 262144 cap makes 40000 padding fit, so this fixture
+    # must be larger than the actual window-derived budget to stay oversized.
+    rows = records(n=1, padding=60000)
     original = deepcopy(rows)
     store = store_for(rows)
     builder = MasteryContextBuilder(store)
@@ -355,7 +550,7 @@ async def test_one_oversized_exchange_uses_exact_recall_without_cutting_tool_pai
     store.update_summary.assert_not_awaited()
     assert result.token_count <= result.budget
     assert "hs-tutor-2" in json.dumps(result.model_history)
-    assert "distinct-0 " * 40000 in result.history_sources["hs-tutor-2"]
+    assert "distinct-0 " * 60000 in result.history_sources["hs-tutor-2"]
     assert not any(
         message.get("tool_calls") or message.get("role") == "tool"
         for message in result.model_history
@@ -396,9 +591,13 @@ async def test_reasoning_allowance_does_not_replace_the_retained_memory_budget(
     from deeptutor.services.session.model_history import history_groups
 
     async def stream(_self, **kwargs):
-        kwargs["outcome"].finish_reason = "stop" if kwargs["max_tokens"] >= 5000 else "max_tokens"
+        # [local patch: P-061] keep the small-cap case genuinely truncated:
+        # a complete object is now accepted even when the provider reports a cap.
+        complete = kwargs["max_tokens"] >= 5000
+        kwargs["outcome"].finish_reason = "stop" if complete else "max_tokens"
         assert kwargs["max_tokens"] <= configured_limit
-        yield memory([archive_id(g) for g in history_groups(builder._summary_rows)])
+        payload = memory([archive_id(g) for g in history_groups(builder._summary_rows)])
+        yield payload if complete else payload[:-1]
 
     monkeypatch.setattr(_ContextSummaryAgent, "stream_llm", stream)
     store = store_for(records())
@@ -406,7 +605,7 @@ async def test_reasoning_allowance_does_not_replace_the_retained_memory_budget(
     result = await builder.build(
         session_id="s",
         llm_config=SimpleNamespace(
-            model="reasoning-model", context_window=272000, max_tokens=configured_limit
+            model="reasoning-model", context_window=40000, max_tokens=configured_limit
         ),
     )
     assert store.update_summary.await_count == int(saved)
@@ -420,8 +619,12 @@ def _truncating_stream(monkeypatch, calls, *, truncate=lambda kwargs: True):
 
     async def stream(_self, **kwargs):
         calls.append(kwargs["max_tokens"])
-        kwargs["outcome"].finish_reason = "max_tokens" if truncate(kwargs) else "stop"
-        yield memory([archive_id(g) for g in history_groups(builder_rows[0]._summary_rows)])
+        # [local patch: P-061] A length marker alone no longer means failure;
+        # the truncation/backoff tests must return genuinely cut JSON.
+        cut = truncate(kwargs)
+        kwargs["outcome"].finish_reason = "max_tokens" if cut else "stop"
+        payload = memory([archive_id(g) for g in history_groups(builder_rows[0]._summary_rows)])
+        yield payload[:-1] if cut else payload
 
     builder_rows = []
     monkeypatch.setattr(_ContextSummaryAgent, "stream_llm", stream)
@@ -433,7 +636,8 @@ async def _build(builder_rows, store, *, max_tokens=4096, model="reasoning-model
     builder_rows[:] = [builder]
     return await builder.build(
         session_id="s",
-        llm_config=SimpleNamespace(model=model, context_window=272000, max_tokens=max_tokens),
+        # Same test-scale window: the fixture stays above the unified plan.
+        llm_config=SimpleNamespace(model=model, context_window=40000, max_tokens=max_tokens),
     )
 
 
@@ -453,6 +657,324 @@ async def test_a_truncated_memory_is_not_retried_on_every_turn(monkeypatch):
     for result in (first, second, third):
         assert result.token_count <= result.budget
         assert "example 0 failed" in json.dumps(result.history_sources)
+
+
+@pytest.mark.asyncio
+async def test_output_cap_truncation_retries_once_with_focused_material_keeping_every_archive(
+    monkeypatch,
+):
+    """P-065: when the output cap cuts the memory JSON, retry different material.
+
+    The first attempt must not be repeated verbatim. The retry may omit only
+    reconstructible workspace directory listings, never an archive group,
+    learner/tutor evidence, learning-state tool results or the source reads.
+    """
+    from deeptutor.capabilities.mastery.memory import archive_id
+    from deeptutor.services.session.model_history import history_groups
+
+    calls = []
+    state = {"count": 0, "ids": []}
+
+    async def stream(_self, **kwargs):
+        state["count"] += 1
+        ids = [archive_id(group) for group in history_groups(builders[-1]._summary_rows)]
+        state["ids"] = ids
+        calls.append(
+            {
+                "user": kwargs["user_prompt"],
+                "system": kwargs["system_prompt"],
+                "max_tokens": kwargs["max_tokens"],
+                "effort": kwargs.get("reasoning_effort"),
+            }
+        )
+        if state["count"] == 1:
+            kwargs["outcome"].finish_reason = "max_tokens"
+            yield memory(ids)[:-1]
+        else:
+            kwargs["outcome"].finish_reason = "stop"
+            yield memory(ids)
+
+    monkeypatch.setattr(_ContextSummaryAgent, "stream_llm", stream)
+    rows = records_with_workspace_listing(n=4)
+    store = store_for(rows)
+    builders = [MasteryContextBuilder(store)]
+    events, collect = event_collector()
+
+    result = await builders[-1].build(
+        session_id="s",
+        llm_config=SimpleNamespace(
+            model="reasoning-model",
+            context_window=40000,
+            max_tokens=4096,
+            reasoning_effort="high",
+            binding="custom",
+        ),
+        on_event=collect,
+    )
+
+    assert len(calls) == 2
+    archive_ids = state["ids"]
+    assert calls[0]["effort"] == "low"
+    assert calls[1]["effort"] == "none"
+    assert archive_ids
+    # Every archive group remains represented in both attempts.
+    assert all(archive in calls[0]["user"] for archive in archive_ids)
+    assert all(archive in calls[1]["user"] for archive in archive_ids)
+    # The retry is materially smaller and says why; the first attempt is untouched.
+    assert "Workspace directory listing omitted" in calls[1]["user"]
+    assert "Workspace directory listing omitted" not in calls[0]["user"]
+    assert len(calls[1]["user"]) < len(calls[0]["user"])
+    assert "COMPACT RETRY AFTER OUTPUT OVERFLOW" in calls[1]["system"]
+    assert "COMPACT RETRY AFTER OUTPUT OVERFLOW" not in calls[0]["system"]
+    # The output limit is not raised to force a pass.
+    assert calls[1]["max_tokens"] == calls[0]["max_tokens"] == 4096
+    # Learner/tutor evidence and the learning-state tool result survive the focus.
+    for evidence in (
+        "I confuse A with B",
+        "This remains uncertain.",
+        "verdict",
+        "partial",
+        "workspace_list",
+    ):
+        assert evidence in calls[1]["user"]
+
+    store.update_summary.assert_awaited_once()
+    assert result.compacted is True
+    assert result.summary_failed is False
+    assert result.token_count <= result.budget
+    # Exact recall still carries the full listing the summary source omitted.
+    assert "page-0-0.md" in json.dumps(result.history_sources)
+
+    # [local patch: P-065] One stage for the whole compaction: the failed first
+    # attempt is an attempt diagnostic, never a final summary_failed ERROR.
+    scoped = summarize_events(events)
+    starts = [event for event in scoped if event.type == StreamEventType.STAGE_START]
+    ends = [event for event in scoped if event.type == StreamEventType.STAGE_END]
+    errors = [event for event in scoped if event.type == StreamEventType.ERROR]
+    retries = [
+        event
+        for event in scoped
+        if event.type == StreamEventType.PROGRESS
+        and event.metadata.get("trace_kind") == "compaction_retry"
+    ]
+    assert len(starts) == 1 and len(ends) == 1
+    assert errors == []
+    assert len(retries) == 1
+    assert retries[0].metadata.get("retry_reason") == "truncated"
+    assert retries[0].metadata.get("summary_failed") is False
+    assert scoped.index(starts[0]) < scoped.index(retries[0]) < scoped.index(ends[0])
+
+
+@pytest.mark.asyncio
+async def test_focused_retry_exhaustion_fails_closed_and_never_moves_the_watermark(
+    monkeypatch,
+):
+    """A second truncation ends this attempt; the next turn waits out the backoff."""
+    from deeptutor.capabilities.mastery.memory import archive_id
+    from deeptutor.services.session.model_history import history_groups
+
+    calls = []
+
+    async def stream(_self, **kwargs):
+        calls.append(kwargs)
+        kwargs["outcome"].finish_reason = "max_tokens"
+        ids = [archive_id(group) for group in history_groups(builders[-1]._summary_rows)]
+        yield memory(ids)[:-1]
+
+    monkeypatch.setattr(_ContextSummaryAgent, "stream_llm", stream)
+    rows = records_with_workspace_listing(n=4)
+    store = store_for(rows)
+    builders = [MasteryContextBuilder(store)]
+    events, collect = event_collector()
+
+    result = await builders[-1].build(
+        session_id="s",
+        llm_config=SimpleNamespace(
+            model="reasoning-model",
+            context_window=40000,
+            max_tokens=4096,
+            reasoning_effort="high",
+            binding="custom",
+        ),
+        on_event=collect,
+    )
+
+    assert len(calls) == 2
+    assert calls[0]["reasoning_effort"] == "low"
+    assert calls[1]["reasoning_effort"] == "none"
+    store.update_summary.assert_not_awaited()
+    assert result.compacted is False
+    assert result.summary_failed is True
+    assert result.summary_error == "truncated"
+    assert result.token_count <= result.budget
+    # Nothing was deleted from durable exact recall.
+    assert "page-0-0.md" in json.dumps(result.history_sources)
+
+    # [local patch: P-065] Final failure: one stage pair, one final ERROR after
+    # the retry attempt; the first failure is not reported as final on its own.
+    scoped = summarize_events(events)
+    starts = [event for event in scoped if event.type == StreamEventType.STAGE_START]
+    ends = [event for event in scoped if event.type == StreamEventType.STAGE_END]
+    errors = [event for event in scoped if event.type == StreamEventType.ERROR]
+    retries = [
+        event
+        for event in scoped
+        if event.type == StreamEventType.PROGRESS
+        and event.metadata.get("trace_kind") == "compaction_retry"
+    ]
+    assert len(starts) == 1 and len(ends) == 1
+    assert len(errors) == 1
+    assert errors[0].metadata.get("summary_failed") is True
+    assert len(retries) == 1
+    assert scoped.index(starts[0]) < scoped.index(retries[0]) < scoped.index(errors[0])
+    assert scoped.index(errors[0]) < scoped.index(ends[0])
+    returned_errors = [
+        event for event in summarize_events(result.events) if event.type == StreamEventType.ERROR
+    ]
+    assert returned_errors == errors
+
+    # The backoff blocks the next turn instead of repeating either input.
+    await MasteryContextBuilder(store).build(
+        session_id="s",
+        llm_config=SimpleNamespace(
+            model="reasoning-model",
+            context_window=40000,
+            max_tokens=4096,
+            reasoning_effort="high",
+            binding="custom",
+        ),
+    )
+    assert len(calls) == 2
+    store.update_summary.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_focused_retry_still_enforces_exact_archive_coverage(monkeypatch):
+    """Shrinking the source never shrinks the expected set or relaxes validation."""
+    from deeptutor.capabilities.mastery.memory import archive_id
+    from deeptutor.services.session.model_history import history_groups
+
+    calls = []
+
+    async def stream(_self, **kwargs):
+        calls.append(kwargs)
+        ids = [archive_id(group) for group in history_groups(builders[-1]._summary_rows)]
+        if len(calls) == 1:
+            kwargs["outcome"].finish_reason = "max_tokens"
+            yield memory(ids)[:-1]
+        else:
+            kwargs["outcome"].finish_reason = "stop"
+            yield memory(["hs-tutor-999"])
+
+    monkeypatch.setattr(_ContextSummaryAgent, "stream_llm", stream)
+    rows = records_with_workspace_listing(n=4)
+    store = store_for(rows)
+    builders = [MasteryContextBuilder(store)]
+    events, collect = event_collector()
+
+    result = await builders[-1].build(
+        session_id="s",
+        llm_config=SimpleNamespace(
+            model="reasoning-model",
+            context_window=40000,
+            max_tokens=4096,
+            reasoning_effort="high",
+            binding="custom",
+        ),
+        on_event=collect,
+    )
+
+    assert len(calls) == 2
+    store.update_summary.assert_not_awaited()
+    assert result.compacted is False
+    assert result.summary_failed is True
+    assert result.summary_error == "error"
+
+    # [local patch: P-065] A post-stream coverage failure is the final stage
+    # failure: one stage pair and one ERROR after the retry, no early success.
+    scoped = summarize_events(events)
+    starts = [event for event in scoped if event.type == StreamEventType.STAGE_START]
+    ends = [event for event in scoped if event.type == StreamEventType.STAGE_END]
+    errors = [event for event in scoped if event.type == StreamEventType.ERROR]
+    retries = [
+        event
+        for event in scoped
+        if event.type == StreamEventType.PROGRESS
+        and event.metadata.get("trace_kind") == "compaction_retry"
+    ]
+    assert len(starts) == 1 and len(ends) == 1
+    assert len(errors) == 1
+    assert errors[0].metadata.get("summary_failed") is True
+    assert len(retries) == 1
+    assert scoped.index(starts[0]) < scoped.index(retries[0]) < scoped.index(errors[0])
+    assert scoped.index(errors[0]) < scoped.index(ends[0])
+    returned_errors = [
+        event for event in summarize_events(result.events) if event.type == StreamEventType.ERROR
+    ]
+    assert returned_errors == errors
+
+
+@pytest.mark.asyncio
+async def test_truncation_without_a_safe_focus_material_does_not_repeat_the_same_call(
+    monkeypatch,
+):
+    """No workspace listing means no provably safe shrink; fail closed instead."""
+    from deeptutor.capabilities.mastery.memory import archive_id
+    from deeptutor.services.session.model_history import history_groups
+
+    calls = []
+
+    async def stream(_self, **kwargs):
+        calls.append(kwargs)
+        kwargs["outcome"].finish_reason = "max_tokens"
+        ids = [archive_id(group) for group in history_groups(builders[-1]._summary_rows)]
+        yield memory(ids)[:-1]
+
+    monkeypatch.setattr(_ContextSummaryAgent, "stream_llm", stream)
+    store = store_for(records())
+    builders = [MasteryContextBuilder(store)]
+    events, collect = event_collector()
+
+    result = await builders[-1].build(
+        session_id="s",
+        llm_config=SimpleNamespace(
+            model="reasoning-model",
+            context_window=40000,
+            max_tokens=4096,
+            reasoning_effort="high",
+            binding="custom",
+        ),
+        on_event=collect,
+    )
+
+    assert len(calls) == 1
+    assert calls[0]["reasoning_effort"] == "low"
+    store.update_summary.assert_not_awaited()
+    assert result.compacted is False
+    assert result.summary_failed is True
+    assert result.summary_error == "truncated"
+
+    # [local patch: P-065] No safe shrink: final failure still has one stage
+    # pair, one final ERROR, and no retry attempt event.
+    scoped = summarize_events(events)
+    starts = [event for event in scoped if event.type == StreamEventType.STAGE_START]
+    ends = [event for event in scoped if event.type == StreamEventType.STAGE_END]
+    errors = [event for event in scoped if event.type == StreamEventType.ERROR]
+    retries = [
+        event
+        for event in scoped
+        if event.type == StreamEventType.PROGRESS
+        and event.metadata.get("trace_kind") == "compaction_retry"
+    ]
+    assert len(starts) == 1 and len(ends) == 1
+    assert len(errors) == 1
+    assert errors[0].metadata.get("summary_failed") is True
+    assert retries == []
+    assert scoped.index(errors[0]) < scoped.index(ends[0])
+    returned_errors = [
+        event for event in summarize_events(result.events) if event.type == StreamEventType.ERROR
+    ]
+    assert returned_errors == errors
 
 
 @pytest.mark.asyncio
@@ -508,7 +1030,7 @@ async def test_other_failures_are_still_retried_every_turn(monkeypatch):
         await MasteryContextBuilder(store).build(
             session_id="s",
             llm_config=SimpleNamespace(
-                model="reasoning-model", context_window=272000, max_tokens=4096
+                model="reasoning-model", context_window=40000, max_tokens=4096
             ),
         )
     assert len(calls) == 2
@@ -529,7 +1051,7 @@ async def test_failed_memory_retries_stay_within_the_history_plan_as_the_session
 
     monkeypatch.setattr(_ContextSummaryAgent, "stream_llm", stream)
     rows = records(n=24)
-    config = SimpleNamespace(model="deepseek-flash", context_window=1048576, max_tokens=8192)
+    config = SimpleNamespace(model="deepseek-flash", context_window=40000, max_tokens=8192)
     for turns in (8, 16, 24):
         store = store_for(rows[: 2 * turns])
         result = await MasteryContextBuilder(store).build(session_id="s", llm_config=config)
@@ -559,7 +1081,7 @@ async def test_a_long_backlog_is_folded_in_bounded_steps(monkeypatch):
     monkeypatch.setattr(_ContextSummaryAgent, "stream_llm", stream)
     builders = []
     rows = records(n=12)
-    config = SimpleNamespace(model="deepseek-flash", context_window=1048576, max_tokens=8192)
+    config = SimpleNamespace(model="deepseek-flash", context_window=40000, max_tokens=8192)
     summary, watermark = "", 0
     # About 6k tokens per exchange: three of them fit the 20k history plan.
     for expected in (
@@ -591,7 +1113,7 @@ async def test_an_oldest_exchange_over_the_plan_sends_no_memory_call(monkeypatch
 
     monkeypatch.setattr(_ContextSummaryAgent, "stream_llm", stream)
     store = store_for(records(n=2, padding=15000))
-    config = SimpleNamespace(model="deepseek-flash", context_window=1048576, max_tokens=8192)
+    config = SimpleNamespace(model="deepseek-flash", context_window=40000, max_tokens=8192)
     for _ in range(2):
         result = await MasteryContextBuilder(store).build(session_id="s", llm_config=config)
         assert result.token_count <= result.budget
@@ -618,7 +1140,7 @@ async def test_the_memory_request_counts_prior_memory_and_instructions(monkeypat
     prior["learner_state"][0]["note"] = "remembered " * 1500
     store = store_for(records(n=4, padding=3100), summary=json.dumps(prior), watermark=2)
     builder = MasteryContextBuilder(store)
-    config = SimpleNamespace(model="deepseek-flash", context_window=1048576, max_tokens=8192)
+    config = SimpleNamespace(model="deepseek-flash", context_window=40000, max_tokens=8192)
     result = await builder.build(session_id="s", llm_config=config)
     assert len(calls) == 1
     sent = count_tokens(calls[0]["user_prompt"]) + count_tokens(calls[0]["system_prompt"])

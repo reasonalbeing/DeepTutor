@@ -1354,6 +1354,176 @@ async def test_turn_runtime_injects_memory_and_refreshes_after_completion(
 
 
 @pytest.mark.asyncio
+async def test_mastery_workspace_injects_l3_memory_without_references(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """A mastery turn reads the global L3 memory even when the composer sends
+    no ``memory_references`` (#local patch mastery-l3-memory).
+
+    The mastery composer never populated that field, so the learner's global
+    teaching preferences were built into the prompt on zero of 118 measured
+    turns. The workspace mode itself now opts the turn into the same L3 read.
+    """
+    store = SQLiteSessionStore(tmp_path / "chat_history.db")
+    runtime = TurnRuntimeManager(store)
+    captured: dict[str, object] = {}
+
+    class FakeContextBuilder:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        async def build(self, **_kwargs):
+            return SimpleNamespace(
+                conversation_history=[],
+                conversation_summary="",
+                context_text="",
+                token_count=0,
+                budget=0,
+            )
+
+    class FakeOrchestrator:
+        async def handle(self, context):
+            captured["memory_context"] = context.memory_context
+            yield StreamEvent(
+                type=StreamEventType.CONTENT,
+                source="chat",
+                stage="responding",
+                content="Let's continue the lesson.",
+                metadata={"call_kind": "llm_final_response"},
+            )
+            yield StreamEvent(type=StreamEventType.DONE, source="chat")
+
+    monkeypatch.setattr("deeptutor.services.llm.config.get_llm_config", lambda: SimpleNamespace())
+    monkeypatch.setattr(
+        "deeptutor.services.session.context_builder.ContextBuilder", FakeContextBuilder
+    )
+    # Mastery turns build their history through the tutoring builder, which
+    # resolves to its own class rather than the chat one.
+    monkeypatch.setattr(
+        "deeptutor.capabilities.mastery.memory.MasteryContextBuilder", FakeContextBuilder
+    )
+    monkeypatch.setattr("deeptutor.runtime.orchestrator.ChatOrchestrator", FakeOrchestrator)
+    monkeypatch.setattr(
+        "deeptutor.services.memory.get_memory_store",
+        lambda: SimpleNamespace(
+            read_l3_concat=lambda: "## Memory\n## Preferences\n- Prefer concise answers.",
+            emit=_noop_async,
+        ),
+    )
+    monkeypatch.setattr(
+        "deeptutor.services.learning_journal.get_learning_journal_store",
+        lambda: SimpleNamespace(injection_markdown=lambda: ""),
+    )
+    monkeypatch.setattr("deeptutor.services.skill.get_skill_service", _fake_skill_service)
+    monkeypatch.setattr("deeptutor.services.persona.get_persona_service", _fake_persona_service)
+
+    _session, turn = await runtime.start_turn(
+        {
+            "type": "start_turn",
+            "content": "continue",
+            "session_id": None,
+            "capability": None,
+            "tools": [],
+            "knowledge_bases": [],
+            "attachments": [],
+            "workspace_mode": "mastery_path",
+            "language": "en",
+            "config": {},
+        }
+    )
+
+    async for _event in runtime.subscribe_turn(turn["id"], after_seq=0):
+        pass
+
+    assert captured["memory_context"] == "## Memory\n## Preferences\n- Prefer concise answers."
+
+
+@pytest.mark.asyncio
+async def test_side_chat_in_mastery_workspace_skips_auto_memory(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """A side chat stays isolated even inside a mastery workspace.
+
+    Reading L3 unconditionally for mastery must not leak the global teaching
+    preferences into a sidebar question about the transcript.
+    """
+    store = SQLiteSessionStore(tmp_path / "chat_history.db")
+    runtime = TurnRuntimeManager(store)
+    captured: dict[str, object] = {}
+
+    class FakeContextBuilder:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        async def build(self, **_kwargs):
+            return SimpleNamespace(
+                conversation_history=[],
+                conversation_summary="",
+                context_text="",
+                token_count=0,
+                budget=0,
+            )
+
+    class FakeOrchestrator:
+        async def handle(self, context):
+            captured["memory_context"] = context.memory_context
+            yield StreamEvent(
+                type=StreamEventType.CONTENT,
+                source="chat",
+                stage="responding",
+                content="It forks the process.",
+                metadata={"call_kind": "llm_final_response"},
+            )
+            yield StreamEvent(type=StreamEventType.DONE, source="chat")
+
+    monkeypatch.setattr("deeptutor.services.llm.config.get_llm_config", lambda: SimpleNamespace())
+    monkeypatch.setattr(
+        "deeptutor.services.session.context_builder.ContextBuilder", FakeContextBuilder
+    )
+    monkeypatch.setattr(
+        "deeptutor.capabilities.mastery.memory.MasteryContextBuilder", FakeContextBuilder
+    )
+    monkeypatch.setattr("deeptutor.runtime.orchestrator.ChatOrchestrator", FakeOrchestrator)
+    monkeypatch.setattr(
+        "deeptutor.services.memory.get_memory_store",
+        lambda: SimpleNamespace(
+            read_l3_concat=lambda: "## Memory\n## Preferences\n- Prefer concise answers.",
+            emit=_noop_async,
+        ),
+    )
+    monkeypatch.setattr(
+        "deeptutor.services.learning_journal.get_learning_journal_store",
+        lambda: SimpleNamespace(injection_markdown=lambda: ""),
+    )
+    monkeypatch.setattr("deeptutor.services.skill.get_skill_service", _fake_skill_service)
+    monkeypatch.setattr("deeptutor.services.persona.get_persona_service", _fake_persona_service)
+
+    parent = await store.ensure_session(None)
+    await store.add_message(parent["id"], "assistant", "In Unix, fork() returns in two processes.")
+    _session, turn = await runtime.start_turn(
+        {
+            "type": "start_turn",
+            "content": "what does this line mean?",
+            "session_id": None,
+            "capability": None,
+            "tools": [],
+            "knowledge_bases": [],
+            "attachments": [],
+            "workspace_mode": "mastery_path",
+            "language": "en",
+            "config": {"selection_tutor_context": {"parent_session_id": parent["id"]}},
+        }
+    )
+
+    async for _event in runtime.subscribe_turn(turn["id"], after_seq=0):
+        pass
+
+    assert captured["memory_context"] == ""
+
+
+@pytest.mark.asyncio
 async def test_a_null_mode_on_the_wire_keeps_the_conversation_in_the_mode_it_was_in(
     tmp_path, monkeypatch
 ):

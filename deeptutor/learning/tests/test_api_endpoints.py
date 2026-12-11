@@ -423,7 +423,7 @@ class TestTopicProductApi:
         assert reloaded.mastery_levels[last_id] == 0.9
         assert [attempt.question_id for attempt in reloaded.quiz_attempts] == ["legacy-evidence"]
 
-    def test_edit_legacy_topic_map_cannot_add_a_ninth_objective(self, client, app):
+    def test_edit_legacy_topic_map_accepts_a_ninth_objective(self, client, app):
         points = [
             KnowledgePoint(
                 id=f"legacy-kp-{index}",
@@ -445,10 +445,10 @@ class TestTopicProductApi:
             "/api/mastery-paths/topics/legacy-path/map", json={"modules": [edited]}
         )
 
-        assert response.status_code == 422
+        assert response.status_code == 200
         reloaded = store.load("legacy-path")
         assert reloaded is not None
-        assert len(reloaded.modules[0].knowledge_points) == 8
+        assert len(reloaded.modules[0].knowledge_points) == 9
 
     def test_edit_topic_map_rejects_empty_region_instead_of_silently_dropping_it(self, client):
         created = client.post(
@@ -991,6 +991,61 @@ class TestProgressBoard:
         assert module["mastered"] == 0
         assert module["total"] == 2
         assert len(module["cards"]) == 2
+
+    def test_board_serializes_sections_and_card_membership(self, client):
+        response = client.post(
+            "/api/mastery-paths/progress/sectionbook/init-modules",
+            json={
+                "modules": [
+                    {
+                        "id": "chapter1",
+                        "name": "Chapter one",
+                        "order": 0,
+                        "sections": [
+                            {
+                                "name": "First section",
+                                "order": 0,
+                                "knowledge_points": [
+                                    {"name": "Atomic point A", "type": "concept"},
+                                    {"name": "Atomic point B", "type": "procedure"},
+                                ],
+                            },
+                            {
+                                "name": "Second section",
+                                "order": 1,
+                                "knowledge_points": [{"name": "Atomic point C"}],
+                            },
+                        ],
+                    }
+                ]
+            },
+        )
+        assert response.status_code == 200, response.text
+
+        board = client.get("/api/mastery-paths/progress/sectionbook/board").json()
+        module = board["modules"][0]
+        assert [section["name"] for section in module["sections"]] == [
+            "First section",
+            "Second section",
+        ]
+        assert len(module["cards"]) == 3
+        first, second, third = board["cards"]
+        assert first["section_id"] == second["section_id"]
+        assert first["section_name"] == "First section"
+        assert third["section_name"] == "Second section"
+
+        mapped = client.get("/api/mastery-paths/progress/sectionbook/map").json()
+        section_payload = mapped["map"]["modules"][0]["sections"]
+        assert [section["name"] for section in section_payload] == [
+            "First section",
+            "Second section",
+        ]
+        # The flat mirror is the same points, not a second copy.
+        flat_ids = {point["id"] for point in mapped["map"]["modules"][0]["knowledge_points"]}
+        nested_ids = {
+            point["id"] for section in section_payload for point in section["knowledge_points"]
+        }
+        assert flat_ids == nested_ids
 
     def test_board_invalid_book_id_returns_400(self, client):
         resp = client.get("/api/mastery-paths/progress/a\\b/board")

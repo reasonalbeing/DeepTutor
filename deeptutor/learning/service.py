@@ -10,6 +10,7 @@ from deeptutor.learning.mastery import compute_mastery
 from deeptutor.learning.models import (
     DeferredObjective,
     ErrorRecord,
+    InheritedMastery,
     InteractionStatus,
     KnowledgePoint,
     LearnerMasteryOverride,
@@ -306,6 +307,46 @@ def assign_objective_identities(
     }
 
 
+def _release_inherited_in_tx(tx: Any, kp_ids: list[str] | str) -> list[str]:
+    """Pop inheritance records inside an open transaction.
+
+    This is the single place inheritance is removed. It does not emit: the
+    caller decides which event describes the release (a learner override and a
+    deliberate release are different acts). Returns the ids actually released.
+    """
+    ids = [kp_ids] if isinstance(kp_ids, str) else list(kp_ids)
+    ids = [str(kp_id).strip() for kp_id in ids if str(kp_id or "").strip()]
+    return [kp_id for kp_id in ids if tx.progress.inherited_mastery.pop(kp_id, None) is not None]
+
+
+def _ensure_review_scheduled_in_tx(progress: LearningProgress, kp_id: str) -> bool:
+    """Put a newly-mastered objective into the ordinary review rotation.
+
+    A claim that never enters ``review_queue`` would be a dead end: marked
+    mastered and then never revisited, which is precisely what makes a
+    no-test mastery mark worthless. The point gets the same first schedule a
+    point that just cleared its gate gets — the scheduler's initial state for
+    its knowledge type, advanced once as a successful retrieval — so the
+    intervals, retention target and queue shape match every other mastered
+    point instead of inventing a second scheduling rule.
+
+    No evidence row is written: the mark itself is the assertion of recall, so
+    the schedule exists while the assessed record stays empty.
+    """
+    if kp_id in progress.repetition_states:
+        return False  # Already in the rotation; keep its own due date.
+    kp_type = progress.knowledge_types.get(kp_id)
+    if kp_type is None:
+        return False
+    from deeptutor.learning.review_strategy import scheduler_for_progress
+
+    scheduler = scheduler_for_progress(progress)
+    state = scheduler.get_initial_state(kp_type, desired_retention=progress.desired_retention)
+    progress.repetition_states[kp_id] = scheduler.schedule_next(state, kp_type, True)
+    progress.review_queue = scheduler.build_review_queue(progress)
+    return True
+
+
 class MasteryInteractionError(RuntimeError):
     """Base error for invalid durable question lifecycle transitions."""
 
@@ -416,6 +457,12 @@ class LearningService:
         for key in list(progress.learner_mastery_overrides.keys()):
             if key not in new_kp_ids:
                 del progress.learner_mastery_overrides[key]
+        # An inherited-mastery record is meaningful only while its child (and
+        # therefore the point it was split from) is on the outline. Keeping a
+        # record for a removed id would make stale mastery look current.
+        for key in list(progress.inherited_mastery.keys()):
+            if key not in new_kp_ids:
+                del progress.inherited_mastery[key]
         for key in list(progress.deferred_objectives.keys()):
             if key not in new_kp_ids:
                 del progress.deferred_objectives[key]
@@ -659,6 +706,15 @@ class LearningService:
             self.update_mastery(
                 progress, knowledge_point_id, self.calculate_mastery(progress, knowledge_point_id)
             )
+            if knowledge_point_id in progress.inherited_mastery and not is_correct:
+                # Inherited mastery is an authority, not a cached score. A wrong
+                # answer neither erases it nor silently turns it into earned
+                # mastery; releasing it is a deliberate, recorded decision.
+                logging.getLogger(__name__).info(
+                    "Wrong answer on inherited-mastery objective %s; inheritance kept "
+                    "until explicitly released",
+                    knowledge_point_id,
+                )
             kp_type = progress.knowledge_types.get(knowledge_point_id)
             if kp_type is not None and scheduler is not None:
                 state = progress.repetition_states.get(
@@ -2270,6 +2326,7 @@ class LearningService:
             progress.repetition_states = {}
             progress.review_queue = []
             progress.learner_mastery_overrides = {}
+            progress.inherited_mastery = {}
             progress.deferred_objectives = {}
             progress.explained_objectives = {}
             progress.pending_question = None
@@ -2309,19 +2366,93 @@ class LearningService:
                     note=str(note or "").strip()[:500],
                 )
                 tx.progress.deferred_objectives.pop(kp_id, None)
+                # A personal claim supersedes inherited authority. Keeping the
+                # record would leave two competing sources for one point, and a
+                # later release could silently un-master work the learner
+                # explicitly claimed — so the claim replaces it outright.
+                released_inheritance = bool(_release_inherited_in_tx(tx, [kp_id]))
+                review_scheduled = _ensure_review_scheduled_in_tx(tx.progress, kp_id)
                 event_type = "mastery.overridden"
             else:
-                if kp_id not in tx.progress.learner_mastery_overrides:
-                    return
+                cleared_override = kp_id in tx.progress.learner_mastery_overrides
                 tx.progress.learner_mastery_overrides.pop(kp_id, None)
-                event_type = "mastery.override_cleared"
+                released_inheritance = bool(_release_inherited_in_tx(tx, [kp_id]))
+                if not cleared_override and not released_inheritance:
+                    return
+                # An explicit "not mastered" must actually clear inherited
+                # mastery, not sit beside it. When the point has no native
+                # attempt/evidence of its own, remove the inherited-only score
+                # and schedule so it returns to the start of its own gate.
+                has_native_evidence = any(
+                    attempt.knowledge_point_id == kp_id and not attempt.voided
+                    for attempt in tx.progress.quiz_attempts
+                ) or any(
+                    event.knowledge_point_id == kp_id for event in tx.progress.learning_evidence
+                )
+                if not has_native_evidence:
+                    tx.progress.mastery_levels.pop(kp_id, None)
+                    tx.progress.qualitative_mastery.pop(kp_id, None)
+                    tx.progress.repetition_states.pop(kp_id, None)
+                    tx.progress.review_queue = [
+                        task
+                        for task in tx.progress.review_queue
+                        if task.knowledge_point_id != kp_id
+                    ]
+                review_scheduled = False
+                event_type = (
+                    "mastery.inheritance_released"
+                    if released_inheritance
+                    else "mastery.override_cleared"
+                )
             tx.touch()
             tx.emit(
                 event_type,
-                {"knowledge_point_id": kp_id, "mastered": bool(mastered)},
+                {
+                    "knowledge_point_id": kp_id,
+                    "mastered": bool(mastered),
+                    "inheritance_released": bool(released_inheritance),
+                    "review_scheduled": bool(review_scheduled),
+                },
             )
 
         progress, _ = self._store.mutate(book_id, update)
+        return progress
+
+    def release_inherited_mastery(
+        self,
+        book_id: str,
+        kp_ids: list[str] | str,
+        *,
+        reason: str = "",
+        session_id: str = "",
+        turn_id: str = "",
+    ) -> LearningProgress:
+        """Remove inherited mastery deliberately; grading never does this.
+
+        This is the single write point for releasing inheritance. A split child
+        loses its inherited gate only here, so an explicit decision (for example
+        after a fresh assessment that disagrees with the source) is recorded as
+        an event rather than happening as a side effect of answering.
+        """
+        ids = [kp_ids] if isinstance(kp_ids, str) else list(kp_ids)
+        ids = [str(kp_id).strip() for kp_id in ids if str(kp_id or "").strip()]
+
+        def release(tx):
+            released = _release_inherited_in_tx(tx, ids)
+            if not released:
+                return
+            tx.touch()
+            tx.emit(
+                "mastery.inheritance_released",
+                {
+                    "knowledge_point_ids": released,
+                    "reason": str(reason or "").strip()[:300],
+                },
+                session_id=session_id,
+                turn_id=turn_id,
+            )
+
+        progress, _ = self._store.mutate(book_id, release)
         return progress
 
     def _recompute_objective_state(
@@ -2332,10 +2463,6 @@ class LearningService:
     ) -> None:
         if not kp_id:
             return
-        self.update_mastery(progress, kp_id, self.calculate_mastery(progress, kp_id))
-        if scheduler is None:
-            return
-        kp_type = progress.knowledge_types.get(kp_id)
         attempts = [
             attempt
             for attempt in progress.quiz_attempts
@@ -2344,6 +2471,15 @@ class LearningService:
         events = [
             event for event in progress.learning_evidence if event.knowledge_point_id == kp_id
         ]
+        if kp_id in progress.inherited_mastery and not attempts and not events:
+            # A split child with no native evidence keeps its inherited
+            # authority (and any zero-count review state) intact. Repairing an
+            # unrelated question must not strip either as a side effect.
+            return
+        self.update_mastery(progress, kp_id, self.calculate_mastery(progress, kp_id))
+        if scheduler is None:
+            return
+        kp_type = progress.knowledge_types.get(kp_id)
         if kp_type is None or (not attempts and not events):
             progress.repetition_states.pop(kp_id, None)
         elif events:
@@ -2936,6 +3072,12 @@ class LearningService:
             if any(item.evidence_id == evidence_id for item in progress.learning_evidence):
                 return False
         progress.qualitative_mastery[kp_id] = bool(passed)
+        if not passed and kp_id in progress.inherited_mastery:
+            logging.getLogger(__name__).info(
+                "Failed qualitative assessment on inherited-mastery objective %s; "
+                "inheritance kept until explicitly released",
+                kp_id,
+            )
         progress.deferred_objectives.pop(kp_id, None)
         current = progress.mastery_levels.get(kp_id, 0.0)
         progress.mastery_levels[kp_id] = max(current, 1.0) if passed else min(current, 0.4)
@@ -3036,8 +3178,12 @@ class LearningService:
                 # Only count KPs from current modules (exclude stale IDs)
                 current_kp_ids = {kp.id for m in progress.modules for kp in m.knowledge_points}
                 total_kps = len(current_kp_ids)
+                points_by_id = {
+                    kp.id: kp for module in progress.modules for kp in module.knowledge_points
+                }
                 total_mastery = sum(
-                    progress.mastery_levels.get(kp_id, 0) for kp_id in current_kp_ids
+                    policy.display_mastery(progress, points_by_id[kp_id])
+                    for kp_id in current_kp_ids
                 )
                 summaries.append(
                     {
@@ -3063,6 +3209,54 @@ class LearningService:
 
     def save(self, progress: LearningProgress) -> None:
         self._store.save(progress)
+
+    def set_teaching_plan(
+        self,
+        book_id: str,
+        *,
+        course: dict[str, Any] | None = None,
+        modules: dict[str, Any] | None = None,
+        points: dict[str, Any] | None = None,
+        drop_points: Any = (),
+        drop_modules: Any = (),
+        replace: bool = False,
+        event_type: str = "teaching_plan.updated",
+        session_id: str = "",
+        turn_id: str = "",
+    ) -> tuple[LearningProgress, Any]:
+        """[local patch: P-055] Upsert a course plan and per-objective entries.
+
+        ``replace=True`` drops the previous plan first (used when a whole
+        outline is replaced); the default merges, so a tutor filling one
+        objective never erases the rest. Entries whose objective no longer
+        exists are dropped before saving.
+        """
+        from deeptutor.learning.teaching_plan import merge_plan, reconcile
+
+        def _apply(tx):
+            base = None if replace else tx.progress.teaching_plan
+            merged = merge_plan(
+                base,
+                course=course,
+                modules=modules,
+                points=points,
+                drop_points=drop_points,
+                drop_modules=drop_modules,
+            )
+            updated = reconcile(merged, tx.progress)
+            tx.progress.teaching_plan = updated
+            tx.emit(
+                event_type,
+                {
+                    "points": len(updated.points) if updated is not None else 0,
+                    "modules": len(updated.modules) if updated is not None else 0,
+                },
+                session_id=str(session_id or ""),
+                turn_id=str(turn_id or ""),
+            )
+            return updated
+
+        return self._store.mutate(book_id, _apply)
 
     async def assess_qualitative_semantic(
         self, book_id, kp_id, *, learner_answer, config=None, **kwargs

@@ -8,7 +8,9 @@ import asyncio
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -35,12 +37,29 @@ from deeptutor.utils.secret_files import ensure_private_directory, ensure_privat
 
 from .ask_user_trace import select_ask_user_events
 from .event_preview import MAX_TRACE_PREVIEW_EVENTS, compact_trace_preview
+
+# [local patch: P-045] Compressed storage for large message metadata snapshots.
+from .metadata_codec import decode as _decode_metadata_json
+from .metadata_codec import encode as _encode_metadata_json
 from .migration_lock import exclusive_lock
 from .provider_response_state import redact_private_message_metadata
 from .reading_quiz_help import update_help
 from .search import bounded_search_excerpt, normalize_search_query
 from .thread_attribution import BACKFILL_ATTEMPTED_KEY, TUTOR_SOURCE_KEY
 from .workspace_preferences import upgrade_workspace_preferences
+
+# [local patch: P-046] Content-addressed blobs for the repeated ``model_turn``
+# payloads (system prompt + tool schemas). Optional: without zstandard every
+# message keeps storing them inline exactly as it did before.
+try:  # pragma: no cover - exercised through the store's own write path
+    import zstandard as _blob_zstd
+except Exception:  # pragma: no cover - keeps the store usable without it
+    _blob_zstd = None
+
+logger = logging.getLogger(__name__)
+
+# Fields of ``model_turn`` that get replaced by a ``<field>_ref`` digest.
+_BLOB_FIELDS = ("system", "tools")
 
 
 def _json_dumps(value: Any) -> str:
@@ -363,6 +382,20 @@ class SQLiteSessionStore:
 
                 CREATE INDEX IF NOT EXISTS idx_turn_events_turn_seq
                     ON turn_events(turn_id, seq);
+
+                -- [local patch: P-046] Content-addressed store for the
+                -- ``model_turn.system`` / ``model_turn.tools`` snapshots that
+                -- repeat across every assistant message of a chat. Messages
+                -- keep only a ``<field>_ref`` digest; rows are never deleted
+                -- (dedup is per content hash, so re-reading old messages must
+                -- keep working).
+                CREATE TABLE IF NOT EXISTS message_metadata_blobs (
+                    sha256 TEXT PRIMARY KEY,
+                    codec TEXT NOT NULL,
+                    raw_bytes INTEGER NOT NULL,
+                    blob BLOB NOT NULL,
+                    created_at REAL NOT NULL
+                );
 
                 CREATE TABLE IF NOT EXISTS notebook_entries (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1137,11 +1170,152 @@ class SQLiteSessionStore:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 30000")
+        # [local patch: sqlite-temp-store-memory] Big sessions (large
+        # metadata_json/events_json) make the planner use a TEMP B-TREE for the
+        # get_messages ORDER BY; when the OS temp dir is missing or unwritable
+        # SQLite reports SQLITE_CANTOPEN as "unable to open database file" even
+        # though the main database opened fine. Keep session temp storage in
+        # memory so reads never depend on the temp directory. Writes/sorts are
+        # serialized by self._lock, so the extra memory is bounded.
+        conn.execute("PRAGMA temp_store = MEMORY")
         try:
             with conn:
                 yield conn
         finally:
             conn.close()
+
+    # [local patch: P-046] --- content-addressed ``model_turn`` blobs --------
+    @staticmethod
+    def _canonical_blob_bytes(value: Any) -> bytes | None:
+        """Stable JSON bytes for one ``model_turn`` field, or None if unserializable.
+
+        ``default=str`` is deliberately NOT used: the round-trip must return the
+        exact value the caller passed in, so a non-serializable payload is left
+        inline instead of being silently stringified.
+        """
+        try:
+            return json.dumps(
+                value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+        except (TypeError, ValueError):
+            return None
+
+    def _extract_model_turn_blobs(self, conn: sqlite3.Connection, metadata: Any) -> Any:
+        """Replace ``model_turn.system`` / ``.tools`` with blob refs.
+
+        Runs on the caller's connection, inside the same transaction as the
+        message INSERT, so a row never points at a blob that was not committed.
+        Must never break persistence: any failure leaves the payload inline.
+        """
+        if _blob_zstd is None or not isinstance(metadata, dict):
+            return metadata
+        model_turn = metadata.get("model_turn")
+        if not isinstance(model_turn, dict):
+            return metadata
+
+        refs: dict[str, str] = {}
+        for field in _BLOB_FIELDS:
+            if field not in model_turn:
+                continue
+            payload = self._canonical_blob_bytes(model_turn[field])
+            if payload is None:
+                continue
+            digest = hashlib.sha256(payload).hexdigest()
+            try:
+                conn.execute(
+                    "INSERT OR IGNORE INTO message_metadata_blobs "
+                    "(sha256, codec, raw_bytes, blob, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        digest,
+                        "zstd",
+                        len(payload),
+                        _blob_zstd.ZstdCompressor(level=3).compress(payload),
+                        time.time(),
+                    ),
+                )
+            except Exception:  # pragma: no cover - dedup must never break writes
+                logger.warning("P-046: could not store model_turn blob %s", digest, exc_info=True)
+                continue
+            refs[f"{field}_ref"] = digest
+
+        if not refs:
+            return metadata
+        dropped = {field for field in _BLOB_FIELDS if f"{field}_ref" in refs}
+        stored_turn = {key: value for key, value in model_turn.items() if key not in dropped}
+        stored_turn.update(refs)
+        # Copy instead of mutating: the caller (turn runtime) still owns the
+        # original metadata object and must keep its full model_turn.
+        return {**metadata, "model_turn": stored_turn}
+
+    @staticmethod
+    def _model_turn_ref_keys(metadata: Any) -> list[str]:
+        """Ref keys present on ``metadata['model_turn']`` (empty = nothing to do)."""
+        if not isinstance(metadata, dict):
+            return []
+        model_turn = metadata.get("model_turn")
+        if not isinstance(model_turn, dict):
+            return []
+        keys: list[str] = []
+        for field in _BLOB_FIELDS:
+            ref_key = f"{field}_ref"
+            value = model_turn.get(ref_key)
+            if isinstance(value, str) and value:
+                keys.append(ref_key)
+        return keys
+
+    def _resolve_model_turn_refs(self, conn: sqlite3.Connection, metadata: Any) -> Any:
+        """Put blob payloads back in place of their refs, in place.
+
+        Row-decoded metadata is a fresh dict, so mutating it is safe. A missing
+        or unreadable blob keeps its ref key (the reader still sees a coherent
+        dict) and only logs a warning — reading history must never fail here.
+        """
+        ref_keys = self._model_turn_ref_keys(metadata)
+        if not ref_keys:
+            return metadata
+        model_turn = metadata["model_turn"]
+        for ref_key in ref_keys:
+            field = ref_key[: -len("_ref")]
+            digest = model_turn[ref_key]
+            row = None
+            try:
+                row = conn.execute(
+                    "SELECT codec, blob FROM message_metadata_blobs WHERE sha256 = ?",
+                    (digest,),
+                ).fetchone()
+            except sqlite3.Error:
+                row = None
+            payload = None
+            if row is not None and row["codec"] == "zstd" and _blob_zstd is not None:
+                try:
+                    payload = json.loads(
+                        _blob_zstd.ZstdDecompressor().decompress(bytes(row["blob"])).decode("utf-8")
+                    )
+                except Exception:
+                    payload = None
+            if payload is None:
+                logger.warning(
+                    "P-046: model_turn blob %s missing or unreadable; keeping %s",
+                    digest,
+                    ref_key,
+                )
+                continue
+            model_turn[field] = payload
+            del model_turn[ref_key]
+        return metadata
+
+    def _decode_message_metadata(self, raw: Any, conn: sqlite3.Connection | None = None) -> Any:
+        """P-045 decode + P-046 ref resolution for one ``metadata_json`` value."""
+        metadata = _decode_metadata_json(raw, {})
+        if not self._model_turn_ref_keys(metadata):
+            # Fast path: the overwhelming majority of rows carry no refs.
+            return metadata
+        if conn is not None:
+            return self._resolve_model_turn_refs(conn, metadata)
+        # Read-only lookup, opened lazily and only when a ref is really there.
+        with self._connect() as own_conn:
+            return self._resolve_model_turn_refs(own_conn, metadata)
 
     def _create_session_sync(
         self,
@@ -2143,6 +2317,16 @@ class SQLiteSessionStore:
                     int(parent_message_id) if parent_message_id is not None else None
                 )
 
+            # [local patch: P-046] The assistant ``model_turn`` snapshot repeats
+            # the same system prompt + tool schemas on every row of a chat; store
+            # those two fields once in ``message_metadata_blobs`` and keep only a
+            # ``<field>_ref`` digest on the message. Runs on this connection, so
+            # blob and row commit together. Non-assistant (and ref-less) rows are
+            # untouched.
+            stored_metadata = metadata or {}
+            if role == "assistant":
+                stored_metadata = self._extract_model_turn_blobs(conn, stored_metadata)
+
             cur = conn.execute(
                 """
                 INSERT INTO messages (
@@ -2157,7 +2341,10 @@ class SQLiteSessionStore:
                     capability or "",
                     _json_dumps(events or []),
                     _json_dumps(attachments or []),
-                    _json_dumps(metadata or {}),
+                    # [local patch: P-045] Assistant snapshots are compressed;
+                    # user rows stay plain JSON (``client_submission_id`` is
+                    # looked up with ``json_extract`` in SQL).
+                    _encode_metadata_json(stored_metadata, compress=role != "user"),
                     now,
                     resolved_parent_id,
                 ),
@@ -2291,7 +2478,10 @@ class SQLiteSessionStore:
                         session_id,
                         msg.get("role") or "user",
                         msg.get("content") or "",
-                        _json_dumps(msg.get("metadata") or {}),
+                        _encode_metadata_json(
+                            msg.get("metadata") or {},
+                            compress=(msg.get("role") or "user") != "user",
+                        ),
                         float(msg.get("created_at") or created_at),
                         prev_id,
                     ),
@@ -2463,7 +2653,8 @@ class SQLiteSessionStore:
                 # (executor writes metadata.turn_id), including the recovered
                 # worker_lost case that never gets an assistant row.
                 stamped_turn_id = ""
-                metadata = _json_loads(user_msg["metadata_json"], {})
+                # [local patch: P-046] Restore any deduped model_turn payloads.
+                metadata = self._decode_message_metadata(user_msg["metadata_json"], conn)
                 if isinstance(metadata, dict):
                     stamped_turn_id = str(metadata.get("turn_id") or "").strip()
                 if stamped_turn_id:
@@ -2619,9 +2810,10 @@ class SQLiteSessionStore:
                     """,
                     (session_id, role),
                 ).fetchone()
-        if row is None:
-            return None
-        return self._serialize_message(row)
+            if row is None:
+                return None
+            # [local patch: P-046] Reuse this connection for ref resolution.
+            return self._serialize_message(row, conn=conn)
 
     async def get_last_message(
         self, session_id: str, role: str | None = None
@@ -2633,6 +2825,9 @@ class SQLiteSessionStore:
         row: sqlite3.Row,
         events: list[dict[str, Any]] | None = None,
         trace: dict[str, Any] | None = None,
+        # [local patch: P-046] Callers that already hold a connection pass it so
+        # ref resolution never opens a second one; None opens lazily on demand.
+        conn: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
         row_keys = row.keys()
         parent_id = row["parent_message_id"] if "parent_message_id" in row_keys else None
@@ -2644,7 +2839,9 @@ class SQLiteSessionStore:
             "capability": row["capability"] or "",
             "events": _json_loads(row["events_json"], []) if events is None else events,
             "attachments": _json_loads(row["attachments_json"], []),
-            "metadata": _json_loads(row["metadata_json"], {}),
+            # [local patch: P-045] Transparently unwraps compressed snapshots.
+            # [local patch: P-046] ...then restores deduped model_turn payloads.
+            "metadata": self._decode_message_metadata(row["metadata_json"], conn),
             "created_at": row["created_at"],
             "parent_message_id": int(parent_id) if parent_id is not None else None,
             **({"trace": trace} if trace is not None else {}),
@@ -2774,7 +2971,9 @@ class SQLiteSessionStore:
                 turn_id = row["trace_turn_id"]
                 if row["role"] == "assistant" and turn_id is not None:
                     events, trace = self._canonical_trace_preview_sync(conn, turn_id, session_id)
-                    result.append(self._serialize_message(row, events=events, trace=trace))
+                    result.append(
+                        self._serialize_message(row, events=events, trace=trace, conn=conn)
+                    )
                     continue
                 legacy_events = _json_loads(row["events_json"], [])
                 if row["role"] == "assistant" and isinstance(legacy_events, list):
@@ -2784,10 +2983,11 @@ class SQLiteSessionStore:
                             row,
                             events=events,
                             trace=trace,
+                            conn=conn,
                         )
                     )
                     continue
-                result.append(self._serialize_message(row))
+                result.append(self._serialize_message(row, conn=conn))
         return result
 
     def _get_message_path_sync(self, session_id: str, leaf_message_id: int) -> list[dict[str, Any]]:
@@ -2815,7 +3015,7 @@ class SQLiteSessionStore:
                 ).fetchone()
                 if row is None:
                     break
-                chain.append(self._serialize_message(row))
+                chain.append(self._serialize_message(row, conn=conn))
                 parent = row["parent_message_id"]
                 current = int(parent) if parent is not None else None
                 safety -= 1
@@ -2850,17 +3050,24 @@ class SQLiteSessionStore:
                 for row in rows:
                     mid = row["id"]
                     if mid not in records:
+                        # [local patch: P-022] Decode message_metadata once and reuse the
+                        # same object for the legacy summary seed and the canonical metadata
+                        # map; summaries_from_events only reads metadata, never mutates it.
+                        # [local patch: P-046] Assistant rows may carry deduped refs.
+                        message_metadata = self._decode_message_metadata(
+                            row["message_metadata"], conn
+                        )
                         records[mid] = {
                             "session_id": row["session_id"],
                             "turn_id": row["turn_id"],
                             "created_at": row["created_at"],
                             "summaries": summaries_from_events(
                                 _json_loads(row["events_json"], []),
-                                _json_loads(row["message_metadata"], {}),
+                                message_metadata,
                             ),
                         }
                         events[mid] = []
-                        metadata[mid] = _json_loads(row["message_metadata"], {})
+                        metadata[mid] = message_metadata
                     if row["type"]:
                         events[mid].append(
                             {
@@ -2920,7 +3127,8 @@ class SQLiteSessionStore:
                             if row["turn_id"] is not None
                             else select_ask_user_events(row["events_json"])
                         ),
-                        "metadata": _json_loads(row["metadata_json"], {}),
+                        # [local patch: P-046] Restores deduped model_turn payloads.
+                        "metadata": self._decode_message_metadata(row["metadata_json"], conn),
                     }
                     for row in rows
                 ]
@@ -2953,7 +3161,8 @@ class SQLiteSessionStore:
                             if row["turn_id"] is not None
                             else select_ask_user_events(row["events_json"])
                         ),
-                        "metadata": _json_loads(row["metadata_json"], {}),
+                        # [local patch: P-046] Restores deduped model_turn payloads.
+                        "metadata": self._decode_message_metadata(row["metadata_json"], conn),
                     }
                 )
                 parent = row["parent_message_id"]

@@ -37,6 +37,7 @@ import {
   REPLY_SENT_AS_NEW_MESSAGE,
 } from "@/lib/ask-user-state";
 import { notify } from "@/lib/notifications";
+import { apiFetch, apiUrl } from "@/shared/api/client"; // [local patch: P-049]
 
 export function MasteryComposer({
   placeholder,
@@ -131,6 +132,48 @@ export function MasteryComposer({
     [awaitingUserReply, disabled, sendMessage, submitUserReply, replyInputRef, t],
   );
 
+  // [local patch: P-049] Manual history compaction for a mastery session —
+  // the same endpoint the chat page's /compact uses.
+  const handleCompact = useCallback(() => {
+    const sessionId = state.sessionId;
+    if (!sessionId) {
+      notify(t("Compaction failed"), { tone: "error" });
+      return;
+    }
+    notify(t("Compacting conversation history…"));
+    void (async () => {
+      try {
+        const response = await apiFetch(
+          apiUrl(`/api/sessions/${encodeURIComponent(sessionId)}/compact`),
+          { method: "POST" },
+        );
+        const result = (await response.json()) as {
+          compacted?: boolean;
+          tokens?: number;
+          // [local patch: P-052] A failed summary still answers 200 with
+          // ``compacted: false``; these flags tell it apart from "nothing to do".
+          summary_failed?: boolean;
+          dropped_turns?: number;
+        };
+        if (result.compacted === true) {
+          notify(
+            t("History compacted (about {{tokens}} tokens now)", {
+              tokens: result.tokens ?? 0,
+            }),
+          );
+        } else if (result.summary_failed === true) {
+          // [local patch: P-052] The compaction ran but the summarizer wrote no
+          // summary. Report the failure, not "nothing yet".
+          notify(t("Compaction failed"), { tone: "error" });
+        } else {
+          notify(t("Nothing to compact yet"));
+        }
+      } catch {
+        notify(t("Compaction failed"), { tone: "error" });
+      }
+    })();
+  }, [state.sessionId, t]);
+
   return (
     <StandaloneComposer
       showCapabilityChip={false}
@@ -146,6 +189,7 @@ export function MasteryComposer({
       resourceCatalog={resourceCatalog}
       resourceSelection={state.resourceSelection}
       onResourceSelectionChange={setResourceSelection}
+      onCompact={handleCompact}
       onSubmit={handleSubmit}
       onCancelStreaming={cancelStreamingTurn}
       // The suggested question *is* the placeholder once there is one: naming

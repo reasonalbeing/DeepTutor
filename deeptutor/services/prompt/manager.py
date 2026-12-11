@@ -6,11 +6,17 @@ Supports multi-language, caching, and language fallbacks.
 
 from pathlib import Path
 from typing import Any
+import logging
 
 import yaml
 
 from deeptutor.runtime.home import PACKAGE_ROOT
 from deeptutor.services.config import parse_language
+
+# [local patch: P-003] stdout is not a valid log sink for a detached backend: if the
+# launching console is gone, print() raises OSError(22) and turns a missing-prompt
+# notice into an exception that swallows the caller's fallback path.
+logger = logging.getLogger(__name__)
 
 
 class PromptManager:
@@ -119,10 +125,12 @@ class PromptManager:
                         with open(prompt_file, encoding="utf-8") as f:
                             return yaml.safe_load(f) or {}
                     except Exception as e:
-                        print(f"Warning: Failed to load {prompt_file}: {e}")
+                        # [local patch: P-003] log instead of print (see module note)
+                        logger.warning("Failed to load %s: %s", prompt_file, e)
                         continue
 
-        print(f"Warning: No prompt file found for {module_name}/{agent_name}")
+        # [local patch: P-003] log instead of print (see module note)
+        logger.debug("No prompt file found for %s/%s", module_name, agent_name)
         return {}
 
     def _fallback_chain(self, lang_code: str) -> list[str]:

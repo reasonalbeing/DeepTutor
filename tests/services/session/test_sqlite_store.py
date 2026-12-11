@@ -1353,6 +1353,41 @@ def test_windows_schema_lock_keeps_waiting_after_lk_lock_gives_up(tmp_path, monk
     assert calls == [1, 1, 0]
 
 
+def test_get_messages_does_not_need_the_os_temp_directory(tmp_path, monkeypatch) -> None:
+    """[local patch: sqlite-temp-store-memory]
+
+    Wide message rows make the planner sort through a TEMP B-TREE. When the
+    inherited temp directory cannot be used, SQLite reports that as
+    ``unable to open database file`` from ``conn.execute()`` even though the
+    database opened fine -- which reached users as "failed to load session".
+    Session reads must not depend on the OS temp directory.
+    """
+    import tempfile
+
+    store = SQLiteSessionStore(tmp_path / "chat_history.db")
+    session_id = store._create_session_sync("wide rows")["id"]
+    payload = json.dumps({"blob": "x" * 60_000})
+    with sqlite3.connect(store.db_path) as conn:
+        for index in range(25):
+            conn.execute(
+                "INSERT INTO messages (session_id, role, content, capability, events_json,"
+                " attachments_json, metadata_json, created_at, parent_message_id)"
+                " VALUES (?, 'assistant', 'body', '', '', '', ?, ?, NULL)",
+                (session_id, payload, time.time() + index),
+            )
+        conn.commit()
+
+    with store._connect() as conn:
+        assert conn.execute("PRAGMA temp_store").fetchone()[0] == 2
+
+    broken = tmp_path / "missing-temp"
+    monkeypatch.setenv("TEMP", str(broken))
+    monkeypatch.setenv("TMP", str(broken))
+    monkeypatch.setattr(tempfile, "tempdir", str(broken), raising=False)
+
+    assert len(store._get_messages_sync(session_id)) == 25
+
+
 def test_windows_schema_lock_raises_other_lock_errors(tmp_path, monkeypatch) -> None:
     import deeptutor.services.session.migration_lock as module
 

@@ -792,6 +792,11 @@ a.dt-panel-row:hover, button.dt-panel-row:hover, .dt-panel-row[aria-pressed="tru
 .dt-outline-module-head { display: flex; align-items: baseline; gap: 10px; padding: 0 10px 6px; }
 .dt-outline-module-head h2 { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; }
 .dt-outline-module-head > span { flex: none; font-size: 11.5px; font-variant-numeric: tabular-nums; color: var(--muted-foreground); }
+/* A section inside a chapter: a quiet heading and its points, indented so the
+   chapter stays the dominant level. It never gates progress. */
+.dt-outline-section + .dt-outline-section { margin-top: 6px; }
+.dt-outline-section-head { display: flex; align-items: center; gap: 8px; padding: 2px 10px 2px 30px; }
+.dt-panel-row-nested { padding-left: 26px; }
 .dt-outline-drawer { margin: 2px 0 8px 42px; padding: 14px 16px; border-radius: 14px; background: rgb(var(--dt-ink, 55 53 47) / 0.035); }
 /* A text field that rests as a soft ring and wakes with the accent. */
 .dt-soft-input { box-shadow: 0 0 0 1px rgb(var(--dt-ink, 55 53 47) / 0.09), 0 1px 2px rgb(15 15 15 / 0.03); transition: box-shadow 160ms var(--dt-ease); }

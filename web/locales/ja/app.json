@@ -6661,5 +6661,20 @@
   "Position": "Position",
   "Action": "Action",
   "Conversation IDs (optional)": "Conversation IDs (optional)",
-  "Leave empty to select all conversations. Separate IDs with commas; preview includes their dependencies. Export still includes the complete feature bundle.": "Leave empty to select all conversations. Separate IDs with commas; preview includes their dependencies. Export still includes the complete feature bundle."
+  "Leave empty to select all conversations. Separate IDs with commas; preview includes their dependencies. Export still includes the complete feature bundle.": "Leave empty to select all conversations. Separate IDs with commas; preview includes their dependencies. Export still includes the complete feature bundle.",
+  "Compress the conversation history into a summary": "Compress the conversation history into a summary",
+  "Compacting conversation history…": "Compacting conversation history…",
+  "History compacted": "History compacted",
+  "History compacted (about {{tokens}} tokens now)": "History compacted (about {{tokens}} tokens now)",
+  "Nothing to compact yet": "Nothing to compact yet",
+  "Compaction failed": "Compaction failed",
+  "History compaction failed": "History compaction failed",
+  "About {{before}} → {{after}} tokens": "About {{before}} → {{after}} tokens",
+  "{{turns}} turns compressed": "{{turns}} turns compressed",
+  "Available after the current turn finishes": "Available after the current turn finishes",
+  "The summary model call failed": "The summary model call failed",
+  "The summary model timed out": "The summary model timed out",
+  "The summary came back empty": "The summary came back empty",
+  "There was not enough history to summarize": "There was not enough history to summarize",
+  "The summary could not be saved": "The summary could not be saved"
 }

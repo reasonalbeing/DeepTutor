@@ -8,6 +8,7 @@ any single segment, so every literal path must be declared above it or it will
 never be reached.
 """
 
+import asyncio
 import logging
 from typing import Any
 
@@ -19,21 +20,33 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-async def _workspace_rows(reader) -> list[dict[str, Any]]:
+async def _workspace_rows(
+    reader, workspace: tuple[str, dict[str, str]] | None = None
+) -> list[dict[str, Any]]:
     """Read one index in the request's workspace, naming it on every row.
 
     Switching workspace is switching stores: these indexes never merge another
     workspace's content. The name stays on the row so follow-up requests and
     links remain pinned to the store the row came from.
+
+    [local patch: P-019] ``workspace`` is an optional precomputed
+    ``(workspace_id, names)`` snapshot. Callers that fan out several readers in
+    one request pass the same snapshot so the workspace-name catalog is read
+    once instead of once per source. Single-reader callers keep the old path.
     """
     from deeptutor.services.workspace import get_content_workspace_service
     from deeptutor.services.workspace.context import current_workspace_id
 
-    workspace_id = current_workspace_id()
-    names = {
-        row["workspace_id"]: row["display_name"]
-        for row in get_content_workspace_service().list_workspaces()
-    }
+    # [local patch: P-019] Reuse the shared enumeration when the caller supplied
+    # one; otherwise enumerate exactly as before.
+    if workspace is None:
+        workspace_id = current_workspace_id()
+        names = {
+            row["workspace_id"]: row["display_name"]
+            for row in get_content_workspace_service().list_workspaces()
+        }
+    else:
+        workspace_id, names = workspace
     return [
         {
             **row,
@@ -143,25 +156,72 @@ async def get_learning_index():
 
         return await get_sqlite_session_store().list_notebook_navigation()
 
-    result = {}
-    failed = []
-    for kind, surface, reader in (
+    # [local patch: P-019] One table drives source order, result keys, module
+    # and surface gates, and the owner override, so the payload stays identical.
+    sources = (
         ("books", "books", books),
         ("mastery", "chat", mastery),
         ("reading", "reading", reading),
         ("watching", "reading", watching),
         ("practice", "chat", practice),
-    ):
-        # Calling a route function directly bypasses its HTTP dependencies.
-        # Never load a source that the learner could not open individually.
-        result[kind] = []
+    )
+    result: dict[str, list[dict[str, Any]]] = {kind: [] for kind, _, _ in sources}
+    failed: list[str] = []
+
+    # Calling a route function directly bypasses its HTTP dependencies.
+    # Never load a source that the learner could not open individually.
+    # [local patch: P-019] Gating stays synchronous and up front, so disabled
+    # readers are never launched — exactly as in the serial version.
+    enabled = []
+    for kind, surface, reader in sources:
         owner = {"watching": "reading", "practice": "notebook"}.get(kind, kind)
         if not module_enabled(owner) or not learning_surface_allowed(surface):
             continue
+        enabled.append((kind, reader))
+
+    if not enabled:
+        return {"sources": result, "failed": failed}
+
+    # [local patch: P-019] Enumerate workspace names once per request and share
+    # the snapshot with every source's row wrapping. If this single lookup
+    # fails, fall back to ``None`` so each source keeps its original independent
+    # enumeration — a transient failure must not fail every source up front.
+    workspace = None
+    try:
+        from deeptutor.services.workspace import get_content_workspace_service
+        from deeptutor.services.workspace.context import current_workspace_id
+
+        workspace = (
+            current_workspace_id(),
+            {
+                row["workspace_id"]: row["display_name"]
+                for row in get_content_workspace_service().list_workspaces()
+            },
+        )
+    except Exception:
+        logger.warning(
+            "Workspace learning index: shared workspace-name lookup failed; "
+            "falling back to per-source lookup",
+            exc_info=True,
+        )
+
+    # [local patch: P-019] Read the enabled sources concurrently. Each task
+    # inherits the request's ContextVars (workspace scope, learning policy), and
+    # a single source failing only adds its own kind to ``failed``.
+    async def read_source(kind: str, reader):
         try:
-            result[kind] = await _workspace_rows(reader)
+            # ``workspace=None`` restores the original per-source enumeration.
+            return kind, await _workspace_rows(reader, workspace), None
         except Exception:
             logger.warning("Workspace learning index unavailable: %s", kind, exc_info=True)
+            return kind, None, kind
+
+    # gather preserves input order, so keys and ``failed`` keep source order.
+    outcomes = await asyncio.gather(*(read_source(kind, reader) for kind, reader in enabled))
+    for kind, rows, error in outcomes:
+        if error is None:
+            result[kind] = rows
+        else:
             failed.append(kind)
     return {"sources": result, "failed": failed}
 

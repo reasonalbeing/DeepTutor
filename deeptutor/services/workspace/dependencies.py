@@ -409,11 +409,15 @@ def _with_historical_references(
 
     db = paths.get_chat_history_db()
     if db.exists():
+        # [local patch: P-045] Message metadata may be a compressed snapshot;
+        # decode through the same codec the session store writes with.
+        from deeptutor.services.session.metadata_codec import decode as _decode_message_metadata
+
         with closing(sqlite3.connect(db)) as conn, conn:
             for sid, raw in conn.execute("SELECT session_id,metadata_json FROM messages"):
                 if sid in prefs and raw:
                     try:
-                        collect(json.loads(raw), prefs[sid], explicit[sid])
+                        collect(_decode_message_metadata(raw, {}), prefs[sid], explicit[sid])
                     except (ValueError, TypeError) as exc:
                         _warn(
                             warnings,

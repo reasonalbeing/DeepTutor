@@ -70,17 +70,49 @@ def _is_critical(event: dict[str, Any]) -> bool:
     return _carries_card(event) or _carries_learner_words(event)
 
 
+def _needs_legacy_payload_truncation(event: dict[str, Any]) -> bool:
+    """Read-only check mirroring every condition in ``_truncate_legacy_payloads``.
+
+    # [local patch: P-028] 把"是否需要截断"的判断从深拷贝之后提前到之前。
+    # 为什么安全：本函数与下方 cap() 使用逐字相同的字段路径与判定条件
+    # (isinstance(str) and len > MAX_LEGACY_EVENT_PAYLOAD_CHARS)，且不写入
+    # 任何对象。因此它对"会不会发生截断"的答案与原实现完全一致。
+    """
+    value = event.get("content")
+    if isinstance(value, str) and len(value) > MAX_LEGACY_EVENT_PAYLOAD_CHARS:
+        return True
+    metadata = event.get("metadata")
+    if isinstance(metadata, dict):
+        tool_metadata = metadata.get("tool_metadata")
+        if isinstance(tool_metadata, dict):
+            for field in ("content", "answer"):
+                value = tool_metadata.get(field)
+                if isinstance(value, str) and len(value) > MAX_LEGACY_EVENT_PAYLOAD_CHARS:
+                    return True
+    return False
+
+
 def _truncate_legacy_payloads(event: dict[str, Any]) -> dict[str, Any]:
     """Bound old embedded payloads without mutating the source event."""
-    truncated = False
+    # [local patch: P-028] 先只读扫描、后按需深拷贝。
+    # 为什么安全：原实现总是先 copy.deepcopy(event)，再在"没有任何字段超长"
+    # 时走 `return bounded if truncated else event` 返回原 event——那份深拷贝
+    # 被整个丢弃，纯属浪费。新实现：
+    #   1) 扫描为 False（无字段超长）：直接 return event，与原实现返回的对象
+    #      （同一个 identity、同一内容）完全一致，且不产生任何拷贝；
+    #   2) 扫描为 True：此刻才 deepcopy，并执行与原实现逐字相同的 cap 逻辑，
+    #      返回与原实现一致的隔离副本（源 event 不被修改）。
+    # 扫描与 cap 的条件逐字相同，且 deepcopy 不改变字符串长度/类型/字典结构，
+    # 故"扫描 True ⇒ 至少一个 cap 命中"成立，两条路径行为均与原实现等价。
+    if not _needs_legacy_payload_truncation(event):
+        return event
+
     bounded = copy.deepcopy(event)
 
     def cap(container: dict[str, Any], field: str) -> None:
-        nonlocal truncated
         value = container.get(field)
         if isinstance(value, str) and len(value) > MAX_LEGACY_EVENT_PAYLOAD_CHARS:
             container[field] = value[:MAX_LEGACY_EVENT_PAYLOAD_CHARS] + _TRUNCATION_NOTICE
-            truncated = True
 
     cap(bounded, "content")
     metadata = bounded.get("metadata")
@@ -89,7 +121,7 @@ def _truncate_legacy_payloads(event: dict[str, Any]) -> dict[str, Any]:
         if isinstance(tool_metadata, dict):
             cap(tool_metadata, "content")
             cap(tool_metadata, "answer")
-    return bounded if truncated else event
+    return bounded
 
 
 def compact_trace_preview(

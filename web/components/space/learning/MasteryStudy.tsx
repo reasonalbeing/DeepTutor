@@ -2,6 +2,7 @@
 
 import { scopedUrl } from "@/lib/workspace-scope";
 import { MASTERY_HOME, masterySessionsRoute, masteryTopicRoute } from "@/lib/learning-routes";
+// [local patch: P-030] temporary render profiler; removed after acceptance.
 
 import { browserStorage } from "@/shared/storage";
 import Tooltip from "@/shared/ui/Tooltip";
@@ -49,6 +50,7 @@ import { copyText } from "@/lib/clipboard";
 import { consumePendingPrompt } from "@/lib/pending-prompt";
 import { buildChatOutline, scrollToChatTurn } from "@/lib/chat-outline";
 import { buildConversationNotebookSave } from "@/lib/conversation-notebook-save";
+import { firstUnmasteredPoint, outlineChapters } from "@/lib/mastery-outline";
 import {
   masterySessionRoute,
   type MasteryMode,
@@ -162,12 +164,8 @@ function currentWaypoint(topic: MasteryTopic, fallback: string, t: Translate) {
       name: topic.next.knowledge_point_name,
     };
   }
-  for (const region of topic.map.modules) {
-    const point = region.knowledge_points.find(
-      (item) => item.status !== "mastered",
-    );
-    if (point) return { id: point.id, name: point.name };
-  }
+  const point = firstUnmasteredPoint(outlineChapters(topic.map));
+  if (point) return { id: point.id, name: point.name };
   return {
     id: "",
     name: topic.map.complete ? t("All complete") : fallback,
@@ -229,7 +227,21 @@ export function MasteryStudy({
   );
   const [viewerOpen, setViewerOpen] = useState(false);
   const [showSaveModal, setShowSaveModal] = useState(false);
-  const sessionActivity = buildSessionActivity(state.messages);
+  // [local patch: P-027] buildSessionActivity walks every message and event to
+  // build the viewer's activity list. Memoising on the messages identity keeps
+  // it off re-renders driven by composer height, ask hint, panel toggles and
+  // streaming flags. Safe: the same input produces the same list, and it is
+  // still handed to the same panel at the same point in the render.
+  const sessionActivity = useMemo(
+    () => buildSessionActivity(state.messages),
+    [state.messages],
+  );
+  // [local patch: P-027] Stable handlers for the panels below; the previous
+  // inline arrows changed identity on every streamed delta. Safe: each only
+  // calls a setState with a constant, so behaviour is identical.
+  const openViewer = useCallback(() => setViewerOpen(true), []);
+  const closeViewer = useCallback(() => setViewerOpen(false), []);
+  const closeSaveModal = useCallback(() => setShowSaveModal(false), []);
   /* ── Transcript scrolling ────────────────────────────────────────────
      Was a bare `scrollIntoView` keyed on message count — no notion of the
      user having scrolled away, so it yanked the view back to the bottom
@@ -270,6 +282,14 @@ export function MasteryStudy({
       ),
     [topic],
   );
+  // [local patch: P-017] Keep the KB-name Set referentially stable. The inline
+  // `new Set(knowledgeBases)` here was rebuilt on every streamed delta, so the
+  // memoised ChatMessageList saw a changed prop and re-rendered the whole
+  // history. Mirrors the stable Set already built in ChatWorkspace.
+  const availableKbNames = useMemo(
+    () => new Set(knowledgeBases),
+    [knowledgeBases],
+  );
   const jumpToTurn = useCallback(
     (key: string) => {
       if (
@@ -288,9 +308,14 @@ export function MasteryStudy({
     scrollToBottom("instant");
   }, [scrollToBottom, shouldAutoScrollRef]);
 
-  const notebookFallbackTitle = topic
-    ? topicDisplayName(topic, t)
-    : t("Mastery Path");
+  // [local patch: P-027] Format the display name once and share it with the
+  // save-payload fallback and the header. Safe: pure formatting of topic/t;
+  // no content, timing or visible text changes.
+  const displayName = useMemo(
+    () => (topic ? topicDisplayName(topic, t) : t("Mastery Path")),
+    [topic, t],
+  );
+  const notebookFallbackTitle = displayName;
   const { modalMessages: notebookSaveMessages, payload: notebookSavePayload } =
     useMemo(
       () =>
@@ -311,12 +336,13 @@ export function MasteryStudy({
     );
   // A new turn is the clearest possible "show me the answer" — re-arm the
   // pin even if a previous turn's browsing had released it.
+  // [local patch: P-027] Reuse the hook's stable re-arm helper instead of
+  // reading scrollHeight and writing scrollTop by hand. Safe: identical flag
+  // set and identical pin, with geometry reads batched before the one write.
   useEffect(() => {
     if (!state.isStreaming) return;
-    shouldAutoScrollRef.current = true;
-    const container = messagesContainerRef.current;
-    if (container) container.scrollTop = container.scrollHeight;
-  }, [messagesContainerRef, shouldAutoScrollRef, state.isStreaming]);
+    resumeFollowingLatest();
+  }, [resumeFollowingLatest, state.isStreaming]);
   const [pendingPrompt, setPendingPrompt] = useState<string | null>(null);
   // Reading a conversation and consulting the map are different moments, so
   // the rail is dismissible — and the choice sticks, since a learner who
@@ -343,6 +369,18 @@ export function MasteryStudy({
       return next;
     });
   }, []);
+  // [local patch: P-056] A point in the rail can be opened in place, so which
+  // one is open belongs to the page — the rail stays a presentation component.
+  // Keyed to the waypoint: when the tutor moves on, the expansion closes, or
+  // it would go on describing a point that is no longer the one being taught.
+  const outlineWaypointId = topic
+    ? currentWaypoint(topic, displayName, t).id
+    : "";
+  const [outlinePointId, setOutlinePointId] = useState<string | null>(null);
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setOutlinePointId(null);
+  }, [outlineWaypointId]);
 
   // A Mastery hand-off may have written the opening line before sending
   // the learner here. Consumed once, so a refresh does not retype it — but
@@ -401,28 +439,30 @@ export function MasteryStudy({
     key: number;
     pointId: string;
   } | null>(null);
+  // [local patch: P-027] Stable close handler for the celebration layer.
+  // Safe: only sets the same state to null as the previous inline arrow.
+  const dismissCelebration = useCallback(() => setCelebration(null), []);
   useEffect(() => {
     if (!topic) return;
+    const points = outlineChapters(topic.map).flatMap((chapter) =>
+      chapter.sections.flatMap((section) => section.knowledge_points),
+    );
     const nextStatus = new Map<string, string>();
-    for (const region of topic.map.modules) {
-      for (const point of region.knowledge_points) {
-        nextStatus.set(point.id, point.status);
-      }
+    for (const point of points) {
+      nextStatus.set(point.id, point.status);
     }
     const priorStatus = priorPointStatusRef.current;
     priorPointStatusRef.current = nextStatus;
     if (!priorStatus) return;
-    for (const region of topic.map.modules) {
-      for (const point of region.knowledge_points) {
-        const before = priorStatus.get(point.id);
-        if (before && before !== "mastered" && point.status === "mastered") {
-          celebrationCounterRef.current += 1;
-          setCelebration({
-            key: celebrationCounterRef.current,
-            pointId: point.id,
-          });
-          return;
-        }
+    for (const point of points) {
+      const before = priorStatus.get(point.id);
+      if (before && before !== "mastered" && point.status === "mastered") {
+        celebrationCounterRef.current += 1;
+        setCelebration({
+          key: celebrationCounterRef.current,
+          pointId: point.id,
+        });
+        return;
       }
     }
   }, [topic]);
@@ -494,6 +534,35 @@ export function MasteryStudy({
       state.isStreaming,
       t,
     ],
+  );
+
+  // [local patch: P-017] Stable identities for the handlers handed to the
+  // memoised ChatMessageList. Inline arrows here were recreated on every
+  // streamed delta, invalidating every memoised AssistantMessage row.
+  const handleChallengeMasteryQuestion = useCallback(
+    (questionId: string) => {
+      if (state.isStreaming || sessionLoading || sessionError) return false;
+      sendMessage(t('Please review assessment {{questionId}} against its original source evidence. If it is unsupported, invalidate it and recompute learning state. Do not grant mastery merely because I challenged it.', { questionId }));
+      return true;
+    },
+    [sendMessage, sessionError, sessionLoading, state.isStreaming, t],
+  );
+
+  const handleLoadMessageTrace = useCallback(
+    (messageId: number) =>
+      state.sessionId
+        ? loadMessageTrace(state.sessionId, messageId)
+        : Promise.resolve(),
+    [state.sessionId, loadMessageTrace],
+  );
+
+  const handleReleaseMessageTrace = useCallback(
+    (messageId: number) => {
+      if (state.sessionId) {
+        releaseMessageTrace(state.sessionId, messageId);
+      }
+    },
+    [state.sessionId, releaseMessageTrace],
   );
 
   const startFromPrompt = useCallback(
@@ -581,7 +650,6 @@ export function MasteryStudy({
     );
   }
 
-  const displayName = topicDisplayName(topic, t);
   const waypoint = currentWaypoint(topic, displayName, t);
   const completed = topic.map.counts.mastered;
   const total = topic.map.counts.total;
@@ -697,6 +765,8 @@ export function MasteryStudy({
             justMasteredId={celebration?.pointId ?? null}
             collapsed={!outlineOpen}
             onToggleCollapsed={toggleOutline}
+            selectedPointId={outlinePointId}
+            onSelectPoint={setOutlinePointId}
           />
         </aside>
 
@@ -832,45 +902,33 @@ export function MasteryStudy({
                         </Link>
                       </div>
                     )}
-                    <ChatMessageList
-                      messages={state.messages}
-                      isStreaming={state.isStreaming}
-                      sessionId={state.sessionId}
-                      language={state.language}
-                      onCopyAssistantMessage={copyAssistantMessage}
-                      onRegenerateMessage={regenerateLastMessage}
-                      canResendLastTurn={state.lastTurnFailed}
-                      onResendLastTurn={resendLastMessage}
-                      onDeleteTurn={deleteTurn}
-                      onDiscardFailedSubmission={discardFailedSubmission}
-                      onRetryFailedSubmission={retryFailedSubmission}
-                      selectedBranches={state.selectedBranches}
-                      onEditMessage={editMessage}
-                      onSwitchBranch={switchBranch}
-                      onSubmitUserReply={submitUserReply}
-                      onAnswerMasteryQuestion={answerMasteryQuestion}
-                      onSkipMasteryQuestion={skipMasteryQuestion}
-                      onChallengeMasteryQuestion={(questionId) => {
-                        if (state.isStreaming || sessionLoading || sessionError) return false;
-                        sendMessage(t('Please review assessment {{questionId}} against its original source evidence. If it is unsupported, invalidate it and recompute learning state. Do not grant mastery merely because I challenged it.', { questionId }));
-                        return true;
-                      }}
-                      onPreviewAttachment={handlePreviewMessageAttachment}
-                      onConfirmOutline={confirmResearchOutline}
-                      onLoadMessageTrace={(messageId) =>
-                        state.sessionId
-                          ? loadMessageTrace(state.sessionId, messageId)
-                          : Promise.resolve()
-                      }
-                      onReleaseMessageTrace={(messageId) => {
-                        if (state.sessionId) {
-                          releaseMessageTrace(state.sessionId, messageId);
-                        }
-                      }}
-                      availableKbNames={new Set(knowledgeBases)}
-                      kbDisplayNames={kbDisplayNames}
-                      showModeBadge={false}
-                    />
+                      <ChatMessageList
+                        messages={state.messages}
+                        isStreaming={state.isStreaming}
+                        sessionId={state.sessionId}
+                        language={state.language}
+                        onCopyAssistantMessage={copyAssistantMessage}
+                        onRegenerateMessage={regenerateLastMessage}
+                        canResendLastTurn={state.lastTurnFailed}
+                        onResendLastTurn={resendLastMessage}
+                        onDeleteTurn={deleteTurn}
+                        onDiscardFailedSubmission={discardFailedSubmission}
+                        onRetryFailedSubmission={retryFailedSubmission}
+                        selectedBranches={state.selectedBranches}
+                        onEditMessage={editMessage}
+                        onSwitchBranch={switchBranch}
+                        onSubmitUserReply={submitUserReply}
+                        onAnswerMasteryQuestion={answerMasteryQuestion}
+                        onSkipMasteryQuestion={skipMasteryQuestion}
+                        onChallengeMasteryQuestion={handleChallengeMasteryQuestion}
+                        onPreviewAttachment={handlePreviewMessageAttachment}
+                        onConfirmOutline={confirmResearchOutline}
+                        onLoadMessageTrace={handleLoadMessageTrace}
+                        onReleaseMessageTrace={handleReleaseMessageTrace}
+                        availableKbNames={availableKbNames}
+                        kbDisplayNames={kbDisplayNames}
+                        showModeBadge={false}
+                      />
                   </div>
                 )}
                 <div ref={messagesEndRef} className="h-px" />
@@ -906,22 +964,22 @@ export function MasteryStudy({
       {celebration && (
         <LevelUpCelebration
           key={celebration.key}
-          onDone={() => setCelebration(null)}
+          onDone={dismissCelebration}
         />
       )}
       {showSaveModal && <SaveToNotebookModal
         open={showSaveModal}
         payload={notebookSavePayload}
         messages={notebookSaveMessages}
-        onClose={() => setShowSaveModal(false)}
+        onClose={closeSaveModal}
       />}
       <SessionViewerPanel
         ref={viewerPanelRef}
         open={viewerOpen}
         sessionId={state.sessionId}
         activity={sessionActivity}
-        onClose={() => setViewerOpen(false)}
-        onAutoOpen={() => setViewerOpen(true)}
+        onClose={closeViewer}
+        onAutoOpen={openViewer}
       />
       <ChatViewerBridges viewerPanelRef={viewerPanelRef} />
     </main>

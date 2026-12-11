@@ -17,6 +17,7 @@ import {
   type ObjectiveReport,
   type ObjectiveStatus,
 } from "@/lib/learning-api";
+import { boardSections } from "@/lib/mastery-outline";
 
 import { ObjectiveDetail } from "./ObjectiveDetail";
 import { formatRelative, knowledgeTypeLabel } from "./format";
@@ -112,7 +113,11 @@ export function LearningBoard({
         className="max-h-[65vh] min-h-0 min-w-0 overflow-auto pb-2 [scrollbar-color:var(--muted-foreground)_var(--muted)] lg:max-h-none"
       >
         <div ref={columns} className="flex w-max min-w-full items-start gap-4">
-          {modules.map((module) => (
+          {modules.map((module) => {
+            const sections = boardSections(module);
+            const mastered = sections.reduce((sum, section) => sum + section.mastered, 0);
+            const total = sections.reduce((sum, section) => sum + section.total, 0);
+            return (
             <div
               key={module.id}
               className="flex w-64 shrink-0 flex-col gap-2 rounded-lg border border-[var(--border)] bg-[var(--muted)]/40 p-3"
@@ -122,11 +127,25 @@ export function LearningBoard({
                   {module.name}
                 </h3>
                 <span className="shrink-0 text-[11px] tabular-nums text-[var(--muted-foreground)]">
-                  {module.mastered}/{module.total}
+                  {mastered}/{total}
                 </span>
               </div>
 
-              {module.cards.map((card) => {
+              {sections.map((section) => (
+                <div key={section.id} className={section.implicit ? "space-y-2" : "space-y-2"}>
+                  {/* A section heads the cards beneath it; its progress is
+                      their sum, and nothing here gates on it. */}
+                  {!section.implicit && (
+                    <div className="flex items-center justify-between gap-2 border-t border-[var(--border)] pt-2 first:border-t-0 first:pt-0">
+                      <h4 className="min-w-0 truncate text-[11px] font-medium text-[var(--muted-foreground)]">
+                        {section.name || t("Untitled section")}
+                      </h4>
+                      <span className="shrink-0 text-[10.5px] tabular-nums text-[var(--muted-foreground)]">
+                        {section.mastered}/{section.total}
+                      </span>
+                    </div>
+                  )}
+                  {section.cards.map((card) => {
                 const open = openId === card.id;
                 return (
                   <div key={card.id}>
@@ -185,9 +204,12 @@ export function LearningBoard({
                     )}
                   </div>
                 );
-              })}
+                  })}
+                </div>
+              ))}
             </div>
-          ))}
+            );
+          })}
         </div>
       </div>
       {scrollRange > 0 && (

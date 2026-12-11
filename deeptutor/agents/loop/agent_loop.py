@@ -42,7 +42,14 @@ from typing import TYPE_CHECKING, Any
 from deeptutor.agents._shared.capability_result import emit_capability_result
 from deeptutor.agents.loop.ask_user_drafts import AskUserDraftEmitter
 from deeptutor.agents.loop.context_budget import LLMRequestSnapshot
-from deeptutor.agents.loop.dsml_tool_calls import DSMLStreamFilter, extract_dsml_tool_calls
+
+# [local patch: P-058]
+from deeptutor.agents.loop.request_profile import request_profile
+from deeptutor.agents.loop.tool_result_projection import project_tool_results_for_model
+from deeptutor.agents.loop.dsml_tool_calls import (
+    DSMLStreamFilter,
+    extract_dsml_tool_calls,
+)
 from deeptutor.agents.loop.loop_state import (
     AgentLoopState,
     LLMCallResult,
@@ -120,11 +127,15 @@ async def _bounded_stream_chunks(stream: Any):
     iterator = stream.__aiter__()
     while True:
         try:
-            yield await asyncio.wait_for(iterator.__anext__(), _STREAM_IDLE_TIMEOUT_SECONDS)
+            yield await asyncio.wait_for(
+                iterator.__anext__(), _STREAM_IDLE_TIMEOUT_SECONDS
+            )
         except StopAsyncIteration:
             return
         except TimeoutError:
-            raise LLMProviderTransportError("The model provider stream timed out.") from None
+            raise LLMProviderTransportError(
+                "The model provider stream timed out."
+            ) from None
 
 
 def _append_directive_to_parts(parts: list[Any], instruction: str) -> list[Any]:
@@ -214,7 +225,9 @@ class AgentLoop:
             self.context, self.stream
         )
         async with self.stream.stage(self.stage, source=self.source):
-            seed_block = await self.pipeline._retrieve_kb_seed_block(self.context, self.stream)
+            seed_block = await self.pipeline._retrieve_kb_seed_block(
+                self.context, self.stream
+            )
             capability_seed = self.pipeline._capability_pre_loop_seed(self.context)
             seed_block = "\n\n".join(
                 block
@@ -234,9 +247,13 @@ class AgentLoop:
             try:
                 engine = os.getenv("DEEPTUTOR_CHAT_ENGINE", "python").strip().lower()
                 if engine == "typescript-native":
-                    engine = "typescript"  # Provider admitted to the compatibility path.
+                    engine = (
+                        "typescript"  # Provider admitted to the compatibility path.
+                    )
                 if engine not in {"python", "typescript"}:
-                    raise ValueError("DEEPTUTOR_CHAT_ENGINE must be python or typescript")
+                    raise ValueError(
+                        "DEEPTUTOR_CHAT_ENGINE must be python or typescript"
+                    )
                 outcome = await self._run_loop(
                     messages=messages,
                     state=state,
@@ -244,11 +261,14 @@ class AgentLoop:
                     scheduler=engine,
                 )
                 if outcome.final_text and (
-                    messages[-1].get("role") != "assistant" or not messages[-1].get("content")
+                    messages[-1].get("role") != "assistant"
+                    or not messages[-1].get("content")
                 ):
                     # Terminator tools and capability overrides can produce the
                     # visible answer without a final model message.
-                    messages.append({"role": "assistant", "content": outcome.final_text})
+                    messages.append(
+                        {"role": "assistant", "content": outcome.final_text}
+                    )
             finally:
                 from deeptutor.services.session.model_history import (
                     complete_tool_results,
@@ -265,12 +285,17 @@ class AgentLoop:
                         ),
                         "system": messages[0]["content"],
                         "tools": self._request_tools,
-                        "route": {"provider": self.pipeline.binding, "model": self.pipeline.model},
+                        "route": {
+                            "provider": self.pipeline.binding,
+                            "model": self.pipeline.model,
+                        },
                         "request_fingerprint": self._request_fingerprint,
                     }
                 )
         if outcome.provider_response_state is not None:
-            self.context.runtime.provider_response_state = outcome.provider_response_state
+            self.context.runtime.provider_response_state = (
+                outcome.provider_response_state
+            )
 
         if state.sources:
             await self.stream.sources(
@@ -290,7 +315,9 @@ class AgentLoop:
         }
         if os.getenv("DEEPTUTOR_CHAT_ENGINE") == "typescript-native":
             payload["execution_runtime"] = "python-effects"
-            payload["compatibility_reason"] = self.pipeline._native_compatibility_reason()
+            payload["compatibility_reason"] = (
+                self.pipeline._native_compatibility_reason()
+            )
         if self._last_request is not None:
             budget = self.pipeline.measure_context_budget(self._last_request)
             if budget is not None:
@@ -305,7 +332,9 @@ class AgentLoop:
         return payload
 
     def _clean(self, text: str) -> str:
-        return clean_thinking_tags(text, self.pipeline.binding, self.pipeline.model).strip()
+        return clean_thinking_tags(
+            text, self.pipeline.binding, self.pipeline.model
+        ).strip()
 
     # ---- agent loop --------------------------------------------------------
 
@@ -326,7 +355,9 @@ class AgentLoop:
             checkpoint_boundary=checkpoint_boundary,
             scheduler=scheduler,
             config={
-                "explorationBudget": max(1, self.pipeline.effective_max_rounds(self.context)),
+                "explorationBudget": max(
+                    1, self.pipeline.effective_max_rounds(self.context)
+                ),
                 "settlementBudget": MAX_SETTLEMENT_ROUNDS,
                 "emptyRecoveryBudget": MAX_REASONING_ONLY_RECOVERIES,
             },
@@ -352,15 +383,21 @@ class AgentLoop:
         )
 
     @staticmethod
-    def _append_loop_instruction(messages: list[dict[str, Any]], instruction: str) -> None:
+    def _append_loop_instruction(
+        messages: list[dict[str, Any]], instruction: str
+    ) -> None:
         """Append a loop directive without creating consecutive user roles."""
         if messages and messages[-1].get("role") == "user":
             content = messages[-1].get("content")
             if isinstance(content, list):
-                messages[-1]["content"] = _append_directive_to_parts(content, instruction)
+                messages[-1]["content"] = _append_directive_to_parts(
+                    content, instruction
+                )
                 return
             prior = str(content or "").rstrip()
-            messages[-1]["content"] = f"{prior}\n\n{instruction}" if prior else instruction
+            messages[-1]["content"] = (
+                f"{prior}\n\n{instruction}" if prior else instruction
+            )
             return
         messages.append({"role": "user", "content": instruction})
 
@@ -445,11 +482,15 @@ class AgentLoop:
             stage=self.stage,
             metadata={"trace_kind": "warning"},
         )
-        self._append_loop_instruction(messages, self.pipeline._finish_exhausted_instruction())
+        self._append_loop_instruction(
+            messages, self.pipeline._finish_exhausted_instruction()
+        )
         try:
             result = await self._call_llm(
                 messages=messages,
-                label=self.pipeline._t("labels.final_response", default="Final response"),
+                label=self.pipeline._t(
+                    "labels.final_response", default="Final response"
+                ),
                 call_kind="llm_final_response",
                 trace_role="response",
                 max_tokens=output_budget,
@@ -508,7 +549,9 @@ class AgentLoop:
             result.text,
             visible_text=result.visible_text,
             continued_answer_parts=continued_answer_parts,
-            empty_response_kind=("reasoning_only" if reasoning_without_answer else None),
+            empty_response_kind=(
+                "reasoning_only" if reasoning_without_answer else None
+            ),
             provider_response_state=_provider_response_state(
                 result.response_output_items,
                 result.reasoning_content,
@@ -553,7 +596,9 @@ class AgentLoop:
                         "output. Please try again or narrow the request."
                     ),
                 )
-            await self.pipeline._emit_protocol_fallback_final_response(self.stream, final_text)
+            await self.pipeline._emit_protocol_fallback_final_response(
+                self.stream, final_text
+            )
         return LoopOutcome(
             final_text=final_text,
             completed=True,
@@ -584,7 +629,9 @@ class AgentLoop:
         if result.deferred_completion_metadata is not None:
             metadata = dict(result.deferred_completion_metadata)
             metadata["call_role"] = "narration"
-            await self.stream.progress("", source=self.source, stage=self.stage, metadata=metadata)
+            await self.stream.progress(
+                "", source=self.source, stage=self.stage, metadata=metadata
+            )
         result.deferred_chunk_metadata = None
         result.deferred_completion_metadata = None
 
@@ -650,8 +697,12 @@ class AgentLoop:
         tool_choice: str | None = None,
     ) -> LLMCallResult:
         prepare = getattr(self.pipeline, "prepare_model_request", None)
-        lesson_messages = await prepare(self.context, self.stream, messages) if prepare else []
-        request_messages = with_transient_model_messages(messages, self._transient_model_messages)
+        lesson_messages = (
+            await prepare(self.context, self.stream, messages) if prepare else []
+        )
+        request_messages = with_transient_model_messages(
+            messages, self._transient_model_messages
+        )
         # Current tool pixels take precedence over cached lesson pages. Neither
         # belongs in the durable dialogue; the hook runs again on forced finish.
         if lesson_messages and not has_image_parts(self._transient_model_messages):
@@ -671,6 +722,10 @@ class AgentLoop:
         )
         await self.pipeline._guard_context_window(
             projected_messages, self.stream, tool_schemas=tool_schemas
+        )
+        # [local patch: P-058] 先保护窗口，再引用，防止锚点被保护器裁掉。
+        projected_messages, tool_projection = project_tool_results_for_model(
+            projected_messages
         )
         stage = self.stage
         call_id = new_call_id(f"{self.source}-{stage}")
@@ -723,7 +778,10 @@ class AgentLoop:
             )
         forced_tool_choice = isinstance(kwargs.get("tool_choice"), dict)
         self._request_tools = tool_schemas
-        from deeptutor.services.llm.request_cache import compare_requests, fingerprint_request
+        from deeptutor.services.llm.request_cache import (
+            compare_requests,
+            fingerprint_request,
+        )
 
         fingerprint = fingerprint_request(
             kwargs["messages"],
@@ -738,6 +796,15 @@ class AgentLoop:
         request_cache = compare_requests(self._request_fingerprint, fingerprint)
         self._request_fingerprint = fingerprint
         trace_meta = merge_trace_metadata(trace_meta, {"request_cache": request_cache})
+        # [local patch: P-058] 复用指纹中的计数，只在完成事件写一份诊断。
+        profile = request_profile(
+            self.pipeline,
+            self.context,
+            kwargs["messages"],
+            kwargs.get("tools"),
+            fingerprint,
+            request_messages,
+        )
         # What this request actually carried, pinned now: the loop keeps
         # appending to ``messages`` and the deferred loader keeps appending to
         # ``tool_schemas``, so the turn's context budget is read off the last
@@ -760,6 +827,8 @@ class AgentLoop:
         chunk_meta = merge_trace_metadata(trace_meta, {"trace_kind": "llm_chunk"})
 
         for attempt in range(len(_PROVIDER_RETRY_DELAYS) + 1):
+            # [local patch: P-058] 每次尝试独立，避免重试串用状态。
+            prompt_cache_diagnostics: dict[str, Any] = {}
             # Providers (esp. Gemini OpenAI-compat) may attach ``usage`` to
             # more than one stream chunk. Keep the latest frame and record it
             # once, only after a successful attempt.
@@ -812,7 +881,10 @@ class AgentLoop:
                         output_emitted = True
                         await _ensure_reasoning_progress_task()
                         await self.stream.thinking(
-                            segment, source=self.source, stage=stage, metadata=chunk_meta
+                            segment,
+                            source=self.source,
+                            stage=stage,
+                            metadata=chunk_meta,
                         )
                         await _maybe_emit_reasoning_progress()
                         continue
@@ -823,7 +895,10 @@ class AgentLoop:
                     visible_text_parts.append(segment)
                     if not defer_visible_output:
                         await self.stream.content(
-                            segment, source=self.source, stage=stage, metadata=chunk_meta
+                            segment,
+                            source=self.source,
+                            stage=stage,
+                            metadata=chunk_meta,
                         )
 
             async def _maybe_emit_reasoning_progress() -> None:
@@ -865,7 +940,9 @@ class AgentLoop:
             async def _ensure_reasoning_progress_task() -> None:
                 nonlocal reasoning_progress_task
                 if reasoning_progress_task is None or reasoning_progress_task.done():
-                    reasoning_progress_task = asyncio.create_task(_reasoning_progress_loop())
+                    reasoning_progress_task = asyncio.create_task(
+                        _reasoning_progress_loop()
+                    )
 
             async def _stop_reasoning_progress_task() -> None:
                 nonlocal reasoning_progress_task
@@ -879,7 +956,9 @@ class AgentLoop:
 
             response_stream = None
             try:
-                sent_content = [message.get("content") for message in kwargs["messages"]]
+                sent_content = [
+                    message.get("content") for message in kwargs["messages"]
+                ]
                 sent_had_images = has_image_parts(kwargs["messages"])
                 # The loop owns retries. Bound both connection setup and idle
                 # reads so cold-start failures cannot park a durable turn.
@@ -917,6 +996,13 @@ class AgentLoop:
                     if getattr(choice, "finish_reason", None):
                         finish_reason = str(choice.finish_reason)
                     provider_fields = getattr(choice, "provider_specific_fields", None)
+                    # [local patch: P-058] provider 诊断不进入下一次模型消息。
+                    if isinstance(provider_fields, dict):
+                        cache_diagnostics = provider_fields.get(
+                            "prompt_cache_diagnostics"
+                        )
+                        if isinstance(cache_diagnostics, dict):
+                            prompt_cache_diagnostics = dict(cache_diagnostics)
                     if isinstance(provider_fields, dict):
                         # A native-provider adapter reports in-flight tool
                         # arguments here; a plain OpenAI-compatible stream
@@ -934,7 +1020,9 @@ class AgentLoop:
                         signed_blocks = provider_fields.get("thinking_blocks")
                         if isinstance(signed_blocks, list) and signed_blocks:
                             thinking_blocks = [
-                                dict(block) for block in signed_blocks if isinstance(block, dict)
+                                dict(block)
+                                for block in signed_blocks
+                                if isinstance(block, dict)
                             ]
                         native_items = provider_fields.get("native_output_items")
                         if isinstance(native_items, list) and any(
@@ -942,7 +1030,9 @@ class AgentLoop:
                             for item in native_items
                         ):
                             response_output_items = [
-                                dict(item) for item in native_items if isinstance(item, dict)
+                                dict(item)
+                                for item in native_items
+                                if isinstance(item, dict)
                             ]
                         provider_reasoning = provider_fields.get("reasoning_content")
                         if (
@@ -964,7 +1054,10 @@ class AgentLoop:
                             await _maybe_emit_reasoning_progress()
                         if not reasoning_parts:
                             for item in native_items or []:
-                                if not isinstance(item, dict) or item.get("type") != "reasoning":
+                                if (
+                                    not isinstance(item, dict)
+                                    or item.get("type") != "reasoning"
+                                ):
                                     continue
                                 item_reasoning = _reasoning_item_text(item)
                                 if not item_reasoning:
@@ -985,7 +1078,9 @@ class AgentLoop:
                     if delta is None:
                         continue
 
-                    reasoning_text = getattr(delta, "reasoning_content", None) or getattr(
+                    reasoning_text = getattr(
+                        delta, "reasoning_content", None
+                    ) or getattr(
                         delta,
                         "reasoning",
                         None,
@@ -997,7 +1092,10 @@ class AgentLoop:
                         output_emitted = True
                         await _ensure_reasoning_progress_task()
                         await self.stream.thinking(
-                            reasoning_text, source=self.source, stage=stage, metadata=chunk_meta
+                            reasoning_text,
+                            source=self.source,
+                            stage=stage,
+                            metadata=chunk_meta,
                         )
                         await _maybe_emit_reasoning_progress()
 
@@ -1168,7 +1266,9 @@ class AgentLoop:
         # structured ``tool_calls`` (issue #666). Always parse/clean the markup
         # (even if the provider also emitted native deltas); prefer native calls
         # when both representations are present to avoid double dispatch.
-        dsml_calls, cleaned_text = extract_dsml_tool_calls(text, self._tool_schema_catalog)
+        dsml_calls, cleaned_text = extract_dsml_tool_calls(
+            text, self._tool_schema_catalog
+        )
         if dsml_calls:
             if not tool_calls:
                 tool_calls = dsml_calls
@@ -1180,7 +1280,9 @@ class AgentLoop:
             # explicit UI mode, so preserve its contract by turning the
             # model's buffered question into a local ask_user card instead of
             # silently degrading to an ordinary prose answer.
-            question = clean_thinking_tags(text, self.pipeline.binding, self.pipeline.model).strip()
+            question = clean_thinking_tags(
+                text, self.pipeline.binding, self.pipeline.model
+            ).strip()
             if not question:
                 question = self.pipeline._t(
                     "notices.ask_questions_fallback_prompt",
@@ -1205,7 +1307,12 @@ class AgentLoop:
                 }
             ]
 
-        if finish_reason == "error" and not text and not tool_calls and not output_emitted:
+        if (
+            finish_reason == "error"
+            and not text
+            and not tool_calls
+            and not output_emitted
+        ):
             # An OpenAI-compatible endpoint may report failure *in band* — a
             # ``finish_reason`` of "error" on an otherwise well-formed stream —
             # rather than as an HTTP status. With no text, no tool call and
@@ -1219,7 +1326,9 @@ class AgentLoop:
                 ),
             )
 
-        truncated_round = call_kind == "agent_loop_round" and _finish_was_truncated(finish_reason)
+        truncated_round = call_kind == "agent_loop_round" and _finish_was_truncated(
+            finish_reason
+        )
         visible_text = "".join(visible_text_parts)
         reasoning_budget_exhausted = bool(
             call_kind == "agent_loop_round"
@@ -1236,7 +1345,9 @@ class AgentLoop:
             and str(finish_reason or "").strip().lower() != "content_filter"
             and (
                 truncated_round
-                or (usage_details.get("completion_tokens", 0) >= max(1, int(max_tokens)))
+                or (
+                    usage_details.get("completion_tokens", 0) >= max(1, int(max_tokens))
+                )
             )
         )
         completion_metadata: dict[str, Any] = {
@@ -1261,7 +1372,19 @@ class AgentLoop:
             "tool_call_chars": tool_call_chars,
             "tool_call_count": len(tool_calls),
         }
-        for key in ("prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens"):
+        # [local patch: P-058] 与真实 usage 关联的一次性请求诊断。
+        completion_metadata["request_profile"] = profile
+        completion_metadata["tool_result_projection"] = tool_projection
+        if prompt_cache_diagnostics:
+            completion_metadata["prompt_cache_diagnostics"] = prompt_cache_diagnostics
+        for key in (
+            "prompt_tokens",
+            "completion_tokens",
+            "total_tokens",
+            "reasoning_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        ):
             completion_metadata[key] = usage_details.get(key, "unavailable")
         if reasoning_budget_exhausted:
             completion_metadata["reasoning_budget_exhausted"] = True
@@ -1295,7 +1418,9 @@ class AgentLoop:
         else:
             logger.info(log_line, *log_args)
 
-        completion_event_metadata = merge_trace_metadata(trace_meta, completion_metadata)
+        completion_event_metadata = merge_trace_metadata(
+            trace_meta, completion_metadata
+        )
         if not defer_visible_output:
             await self.stream.progress(
                 "",
@@ -1362,7 +1487,9 @@ class AgentLoop:
                 # Some thinking models reject a forced choice while supporting
                 # the schemas themselves. Keep the tool surface and its cache.
                 retry_kwargs = {**kwargs, "tool_choice": "auto"}
-                return await self._create_response_stream(retry_kwargs, trace_meta, stage)
+                return await self._create_response_stream(
+                    retry_kwargs, trace_meta, stage
+                )
             if kwargs.get("tools") and is_tool_schema_unsupported(exc):
                 # Capture the provider's raw rejection body. Without it there is
                 # no way to tell *which* parameter/shape a new model family
@@ -1431,7 +1558,8 @@ async def _single_chunk_stream(response: Any) -> Any:
             extra_content=getattr(call, "extra_content", None),
             function=SimpleNamespace(
                 name=getattr(getattr(call, "function", None), "name", ""),
-                arguments=getattr(getattr(call, "function", None), "arguments", "") or "",
+                arguments=getattr(getattr(call, "function", None), "arguments", "")
+                or "",
             ),
         )
         for index, call in enumerate(getattr(message, "tool_calls", None) or [])
@@ -1445,7 +1573,9 @@ async def _single_chunk_stream(response: Any) -> Any:
                     tool_calls=tool_calls or None,
                 ),
                 finish_reason=getattr(choice, "finish_reason", None),
-                provider_specific_fields=getattr(message, "provider_specific_fields", None),
+                provider_specific_fields=getattr(
+                    message, "provider_specific_fields", None
+                ),
             )
         ],
         usage=getattr(response, "usage", None),

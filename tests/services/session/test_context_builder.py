@@ -12,9 +12,11 @@ import pytest
 from deeptutor.services.prompt import get_prompt_manager
 from deeptutor.services.prompt.language import language_label
 from deeptutor.services.session.context_builder import (
+    KEEP_RECENT_WINDOW_RATIO,
     MAX_HISTORY_PLAN_TOKENS,
     MAX_RAW_REBUILD_TOKENS,
     MAX_SUMMARY_OUTPUT_TOKENS,
+    SUMMARY_BUDGET_MIN_TOKENS,
     ContextBuilder,
     ContextBuildResult,
     _ContextSummaryAgent,
@@ -174,7 +176,10 @@ class TestContextBuilderBudgets:
 
     def test_summary_budget(self) -> None:
         builder = ContextBuilder(store=MagicMock(), summary_target_ratio=0.40)
-        assert builder._summary_budget(1000) == 400
+        # [local patch: P-049] the ratio still sets the target above the floor...
+        assert builder._summary_budget(50_000) == 20_000
+        # ...and the 2K floor binds below it (a tiny plan must not ask for ~400).
+        assert builder._summary_budget(1_000) == SUMMARY_BUDGET_MIN_TOKENS
 
     def test_summary_budget_minimum(self) -> None:
         builder = ContextBuilder(store=MagicMock(), summary_target_ratio=0.01)
@@ -195,22 +200,28 @@ class TestContextBuilderBudgets:
         assert builder._summary_budget(MAX_HISTORY_PLAN_TOKENS, cfg) == 50
 
     def test_recent_budget(self) -> None:
-        builder = ContextBuilder(store=MagicMock(), summary_target_ratio=0.40)
-        recent = builder._recent_budget(1000)
-        assert recent == 1000 - 400
+        # [local patch: P-049] the verbatim tail is 10% of the model window, not
+        # "whatever the plan leaves after the summary".
+        builder = ContextBuilder(store=MagicMock())
+        cfg = self._make_llm_config(4096, context_window=100_000)
+        assert builder._recent_budget(cfg) == int(100_000 * KEEP_RECENT_WINDOW_RATIO)
 
     def test_recent_budget_minimum(self) -> None:
         builder = ContextBuilder(store=MagicMock(), summary_target_ratio=0.99)
         assert builder._recent_budget(200) >= 128
 
     def test_recent_budget_preserves_headroom_when_summary_is_capped(self) -> None:
-        builder = ContextBuilder(store=MagicMock(), summary_target_ratio=0.40)
+        builder = ContextBuilder(store=MagicMock())
         cfg = self._make_llm_config(4096, context_window=983_616)
-        recent_budget = builder._recent_budget(MAX_HISTORY_PLAN_TOKENS)
-        summary_budget = builder._summary_budget(MAX_HISTORY_PLAN_TOKENS, cfg)
+        history_budget = builder._history_budget(cfg)
+        recent_budget = builder._recent_budget(cfg)
+        summary_budget = builder._summary_budget(history_budget, cfg)
 
-        assert recent_budget == int(MAX_HISTORY_PLAN_TOKENS * 0.60)
-        assert recent_budget + summary_budget < MAX_HISTORY_PLAN_TOKENS
+        # [local patch: P-049] a capped summary never eats the tail: the tail is
+        # still 10% of the window and plan + summary together leave headroom.
+        assert recent_budget == int(983_616 * KEEP_RECENT_WINDOW_RATIO)
+        assert summary_budget == 4096
+        assert recent_budget + summary_budget < history_budget
 
     def test_rebuild_source_budget_has_absolute_cap(self) -> None:
         builder = ContextBuilder(store=MagicMock())
@@ -466,10 +477,12 @@ class TestContextBuilderBuild:
         cfg.context_window = 983_616
 
         def _fake_count_tokens(text: str) -> int:
-            if text in {"old turn", "recent turn"}:
+            if text == "User: old turn\nAssistant: recent turn":
+                return 370_000
+            if "old turn" in text:
+                return 300_000
+            if "recent turn" in text:
                 return 70_000
-            if "User: old turn" in text and "Assistant: recent turn" in text:
-                return 140_000
             return 100
 
         with patch(
@@ -478,9 +491,17 @@ class TestContextBuilderBuild:
         ):
             result = await builder.build(session_id="s1", llm_config=cfg)
 
+        # [local patch: P-049] a 1M-class window still plans at the 262,144 cap;
+        # the tail is 10% of the *window* and the summary stays inside the
+        # model's own output limit, so all three budgets leave headroom.
         assert result.budget == MAX_HISTORY_PLAN_TOKENS
+        select_recent.assert_called_once()
+        assert select_recent.call_args.args[1] == int(983_616 * KEEP_RECENT_WINDOW_RATIO)
         assert builder._summarize.call_args.kwargs["summary_budget"] == 4096
-        assert select_recent.call_args.args[1] == int(MAX_HISTORY_PLAN_TOKENS * 0.60)
+        assert (
+            select_recent.call_args.args[1] + builder._summarize.call_args.kwargs["summary_budget"]
+            < result.budget
+        )
         store.update_summary.assert_awaited_once_with("s1", "SUMMARY", 1)
 
 
@@ -504,7 +525,7 @@ class TestTrimIncompleteTail:
 
 class TestContextBuilderSummarize:
     @pytest.mark.asyncio
-    async def test_target_stays_below_small_output_cap(self) -> None:
+    async def test_target_stays_below_small_output_cap(self, task_model_catalog) -> None:
         captured: dict[str, Any] = {}
 
         async def _stream_llm(**kwargs: Any):
@@ -539,7 +560,7 @@ class TestContextBuilderSummarize:
         ],
     )
     async def test_summary_instruction_names_the_session_language(
-        self, language: str, expected: str
+        self, language: str, expected: str, task_model_catalog
     ) -> None:
         captured: dict[str, Any] = {}
 
@@ -663,23 +684,26 @@ class TestContextBuilderSummarizePaths:
     ) -> None:
         _pin_exact_token_counts(monkeypatch)
         messages = [
-            {"id": 1, "role": "user", "content": "RAW_OLDEST_MARKER " + "w1 " * 600},
+            {"id": 1, "role": "user", "content": "FOLD_MARKER " + "w1 " * 600},
             {"id": 2, "role": "assistant", "content": "w2 " * 600},
-            {"id": 3, "role": "user", "content": "FOLD_MARKER " + "w3 " * 400},
-            {"id": 4, "role": "assistant", "content": "recent answer"},
+            {"id": 3, "role": "user", "content": "w3 " * 400},
+            {"id": 4, "role": "assistant", "content": "RECENT_MARKER recent answer"},
         ]
-        store = _make_store(messages, summary="OLD SUMMARY", up_to=2)
+        # No watermark: every row is unsummarized, so the 1,605-token history is
+        # over the 500-token plan while the retained tail (last row) fits.
+        store = _make_store(messages, summary="OLD SUMMARY", up_to=0)
         builder = ContextBuilder(store=store)
         builder._summarize = AsyncMock(return_value=("NEW SUMMARY", []))
 
         await builder.build(session_id="s1", llm_config=_small_window_cfg())
 
         source = builder._summarize.call_args.kwargs["source_text"]
-        # Prefix transcript (>1024 tokens) exceeds the rebuild budget:
-        # degrade to folding the stored summary plus older turns only.
+        # The older 1,602-token transcript exceeds the 1,024-token raw-rebuild
+        # budget: degrade to folding the stored summary plus older turns only.
+        assert "Conversation history to summarize:" not in source
         assert "Existing summary:\nOLD SUMMARY" in source
         assert "FOLD_MARKER" in source
-        assert "RAW_OLDEST_MARKER" not in source
+        assert "RECENT_MARKER" not in source
         store.update_summary.assert_awaited_once_with("s1", "NEW SUMMARY", 3)
 
     @pytest.mark.asyncio
@@ -751,6 +775,7 @@ async def test_compaction_uses_discovered_prompt_and_preserves_sources_and_priva
     monkeypatch: pytest.MonkeyPatch,
     language: str,
     capsys: pytest.CaptureFixture[str],
+    task_model_catalog,
 ) -> None:
     session_id, _watermark, original = await _seed_compaction_session(sqlite_store)
     captured: dict[str, Any] = {}
@@ -797,6 +822,7 @@ async def test_failed_compaction_preserves_durable_history_and_retries(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     failure: str,
+    task_model_catalog,
 ) -> None:
     session_id, watermark, original = await _seed_compaction_session(sqlite_store)
     monkeypatch.setattr("deeptutor.agents.base_agent.get_agent_params", lambda _module: {})

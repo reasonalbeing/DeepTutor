@@ -794,6 +794,10 @@ class LearningStore:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 30000")
+        # [local patch: sqlite-temp-store-memory] Mastery/reading queries sort
+        # rows that carry large *_json payloads; keep temp storage in memory so
+        # they never depend on the process temp directory being writable.
+        conn.execute("PRAGMA temp_store = MEMORY")
         try:
             yield conn
         finally:

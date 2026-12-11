@@ -139,3 +139,37 @@ test("every task name and sentence exists in both locales", () => {
     `copy still in English under zh: ${untranslated.join(" | ")}`,
   );
 });
+
+test("history compaction is background work, and no task row can fall back to chat", () => {
+  // [local patch: P-060] Compaction rewrites what the next turn reads, so the
+  // backend refuses to run it on the chat model — inheriting there is a
+  // failure, not a cheaper default. The page has to say both halves of that:
+  // that the task model is what runs it, and that the chat model cannot.
+  const summary = pageTaskText().get("context_summary");
+  assert.ok(summary, "context_summary has no wording on the page");
+  assert.match(summary.detail, /background task model/i);
+  assert.match(summary.detail, /chat model/i);
+
+  // The chat model stays an option in exactly one place — the global choice —
+  // so no per-task row can offer to inherit it through the select.
+  const source = fs.readFileSync(PAGE, "utf8");
+  const chatOptions =
+    source.match(/label: t\("Follow the chat model"\)/g) ?? [];
+  assert.equal(
+    chatOptions.length,
+    1,
+    "the chat model is offered as a task fallback somewhere else",
+  );
+
+  // The two sentences the compaction row adds when inheriting cannot work.
+  const en = locale("en");
+  const zh = locale("zh");
+  for (const key of [
+    "This task cannot follow the chat model — pick a background task model.",
+    "The global task model follows the chat model, so compaction cannot run. Choose a background task model above.",
+  ]) {
+    assert.ok(key in en, `missing in en: ${key}`);
+    assert.ok(key in zh, `missing in zh: ${key}`);
+    assert.notEqual(zh[key], key, `still in English under zh: ${key}`);
+  }
+});

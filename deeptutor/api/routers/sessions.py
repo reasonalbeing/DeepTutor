@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -462,7 +463,10 @@ async def get_session(session_id: str):
     _attach_orphaned_failed_turns(
         session.get("messages", []), await store.list_orphaned_failed_turns(session_id)
     )
-    _redact_private_message_metadata(session.get("messages", []))
+    # [local patch: P-026-N6] Drop the second provider-state redaction pass.
+    # Why safe: both concrete stores already redact in get_session_with_messages,
+    # and _attach_orphaned_failed_turns only adds "orphaned_failed_turn", so
+    # the removed pass was a no-op over an already-redacted message list.
     _truncate_oversized_events(session.get("messages", []))
     return session
 
@@ -761,6 +765,68 @@ async def restore_session(session_id: str):
         raise HTTPException(status_code=404, detail="Session not found in recycle bin")
     refreshed = await store.get_session(session_id)
     return {"restored": True, "session": refreshed}
+
+
+@router.post("/{session_id}/compact")
+async def compact_session_history(session_id: str):
+    """[local patch: P-049] Fold older history into the summary on demand."""
+    from deeptutor.capabilities.mastery.memory import MasteryContextBuilder
+    from deeptutor.services.llm.config import get_llm_config
+    from deeptutor.services.session.context_builder import ContextBuilder
+
+    store = get_session_store()
+    session = await store.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    prefs = session.get("preferences") or {}
+    is_mastery = (
+        prefs.get("workspace_mode") == "mastery_path" or prefs.get("capability") == "mastery_path"
+    )
+    builder = MasteryContextBuilder(store) if is_mastery else ContextBuilder(store)
+    # [local patch: P-049] Never rewrite the summary while a turn is still
+    # writing to the same session; the caller retries once it finishes.
+    if await store.get_active_turn(session_id) is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="A turn is still running; try compacting again when it finishes.",
+        )
+    try:
+        llm_config = get_llm_config()
+        # [local patch: P-056] time the build so the durable notice can carry
+        # real start/end stamps instead of an estimate.
+        started_at = time.time()
+        result = await builder.build(
+            session_id=session_id,
+            llm_config=llm_config,
+            language=str(prefs.get("language") or "en"),
+            compact=True,
+        )
+        ended_at = time.time()
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    # [local patch: P-056] Record the manual compaction as a UI-only system row
+    # (``auto: false``). Best-effort: never fail the request over a notice.
+    from deeptutor.services.session.turns.executor import _add_compaction_notice
+
+    await _add_compaction_notice(
+        store,
+        session_id=session_id,
+        result=result,
+        auto=False,
+        started_at=started_at,
+        ended_at=ended_at,
+    )
+    return {
+        "ok": True,
+        "compacted": result.compacted,
+        "tokens": result.token_count,
+        "budget": result.budget,
+        "summary_chars": len(result.conversation_summary),
+        # [local patch: P-052] a failed summarization degrades instead of
+        # silently returning a smaller token count with no visible reason.
+        "summary_failed": result.summary_failed,
+        "dropped_turns": result.dropped_turns,
+    }
 
 
 @router.delete("/{session_id}/purge")

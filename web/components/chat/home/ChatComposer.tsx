@@ -279,6 +279,8 @@ export default memo(function ChatComposer({
   replyLanguageDefaultLabel,
   replyLanguageDisabled,
   onReplyLanguageChange,
+  // [local patch: P-049]
+  onCompact,
   resourceCatalog,
   resourceSelection,
   onResourceSelectionChange,
@@ -425,6 +427,8 @@ export default memo(function ChatComposer({
   replyLanguageDefaultLabel?: string;
   replyLanguageDisabled?: boolean;
   onReplyLanguageChange?: (value: string) => void;
+  /** [local patch: P-049] Compress this conversation's history. */
+  onCompact?: () => void;
   /**
    * Skill / MCP narrowing for this conversation. Supplied together: the
    * catalog is what may be picked (already clipped to what the workspace
@@ -910,7 +914,10 @@ export default memo(function ChatComposer({
   // doesn't get re-rendered just because we observed a content-empty toggle.
   const handleInputChange = useCallback((val: string) => {
     draftTextRef.current = val;
-    const next = !!val.trim();
+    // [local patch: P-023-4] Equivalent to `!!val.trim()` with the same
+    // whitespace set, but tests the draft in place instead of allocating a
+    // trimmed copy of the whole string on every keystroke.
+    const next = /\S/.test(val);
     setHasContent((prev) => (prev === next ? prev : next));
     if (suppressDraftSaveRef.current) return;
     draftRevisionRef.current += 1;
@@ -922,6 +929,14 @@ export default memo(function ChatComposer({
     draftLocationRef.current = currentWorkspaceDraftLocation();
     scheduleDraftSave();
   }, [scheduleDraftSave]);
+
+  // [local patch: P-023-4] The old inline arrow changed identity on every
+  // ChatComposer render (including the hasContent toggle on the first
+  // keystroke), which broke memo(ComposerInput). Stable when the parent's
+  // callbacks are stable; the same `true` is passed when both props exist.
+  const openPersonaSelector = useCallback(() => {
+    onPersonaSelectorOpenChange?.(true);
+  }, [onPersonaSelectorOpenChange]);
 
   const doSend = useCallback(
     (content: string) => {
@@ -1014,6 +1029,11 @@ export default memo(function ChatComposer({
         ? "blocked"
         : "ready";
 
+  // [local patch: P-023-4] Left as a plain object deliberately: React
+  // Compiler rejects memoizing it (useMemo deps "may be modified later" and
+  // refs cannot be read during render). Its ten fields are cheap to build,
+  // and ChatSpaceMenu only sees it while the @ popup is open. The callback
+  // passed to ComposerInput was stabilized instead (see openPersonaSelector).
   const spaceSelectionCounts: SpaceSelectionCounts = {
     attachments: attachments.length,
     knowledge: selectedKnowledgeBases.length,
@@ -1413,7 +1433,7 @@ export default memo(function ChatComposer({
             onSelectMemoryPicker={onSelectMemoryPicker}
             onOpenPersonaSelector={
               onPersonaSelectionChange && onPersonaSelectorOpenChange
-                ? () => onPersonaSelectorOpenChange(true)
+                ? openPersonaSelector
                 : undefined
             }
             replyLanguageOverride={replyLanguageOverride}
@@ -1421,6 +1441,7 @@ export default memo(function ChatComposer({
             replyLanguageDefaultLabel={replyLanguageDefaultLabel}
             replyLanguageDisabled={replyLanguageDisabled}
             onReplyLanguageChange={onReplyLanguageChange}
+            onCompact={onCompact}
             languagePickerBelow={!hasMessages && !docked}
             placeholder={inputPlaceholder ?? (createKindDef ? t(createKindDef.placeholderKey) : undefined)}
             placeholderCompletion={inputPlaceholderCompletion}

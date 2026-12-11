@@ -70,6 +70,8 @@ import {
   repairChineseEmphasis,
 } from "@/lib/markdown-display";
 import { normalizeMessageContent } from "@/lib/message-content";
+// [local patch: P-056] 压缩通知行的识别（其余 system 消息仍然不进入对话流）。
+import { isCompactionNoticeMessage } from "@/lib/compaction-notice";
 import {
   buildVisiblePath,
   persistedBranchSelections,
@@ -392,6 +394,9 @@ export interface MessageItem {
   attachments?: MessageAttachment[];
   requestSnapshot?: MessageRequestSnapshot;
   trace?: MessageTraceMetadata;
+  /** [local patch: P-056] 后端消息的 metadata_json，目前只有压缩通知
+   *  （`kind === "compaction"`）需要，其它消息不带，避免整段历史多存一份。 */
+  metadata?: Record<string, unknown>;
   /** Edit-branching: id of the message this row continues. */
   parentMessageId?: number | null;
   /** This submission never reached the server (#1594). Rendered with an
@@ -2146,6 +2151,24 @@ export function ChatStateAdapterProvider({
   >(null);
   const principalRef = useRef(recoveryPrincipal());
   const principalResolvedRef = useRef(principalRef.current !== null);
+  // [local patch: P-049] Automatic history compaction publishes many
+  // ``summarize_context`` rows per turn. Remember which turn(s) already got
+  // their start/end notice so the user sees at most one popup pair.
+  const compactionNoticeRef = useRef<{
+    turn: string;
+    started: boolean;
+    ended: boolean;
+    failed: boolean;
+    // [local patch: P-052] The failure notice is emitted as soon as the error
+    // event arrives, so a later ``stage_end`` must not repeat it.
+    failedAnnounced: boolean;
+  }>({
+    turn: "",
+    started: false,
+    ended: false,
+    failed: false,
+    failedAnnounced: false,
+  });
 
   useEffect(() => {
     const onPrincipalChanged = () => {
@@ -2225,7 +2248,13 @@ export function ChatStateAdapterProvider({
   const hydrateMessages = useCallback(
     (messages: SessionMessage[]): MessageItem[] => {
       return messages
-        .filter((message) => message.role !== "system")
+        // [local patch: P-056] 压缩通知是 system 行里唯一要进对话流的一种：
+        // 它记录"这里发生过一次历史压缩"，必须刷新后仍在。其余 system 消息
+        // 仍按原样丢弃（后端接地的提示不进气泡）。
+        .filter(
+          (message) =>
+            message.role !== "system" || isCompactionNoticeMessage(message),
+        )
         // A row with no text, no attachments and no events has nothing to
         // render — it comes out as an empty bubble. Worse, it still counts as
         // a message, so a conversation holding only such a row shows neither
@@ -2269,6 +2298,11 @@ export function ChatStateAdapterProvider({
             ...(message.role === "user" && message.metadata?.orphaned_failed_turn
               ? { orphanedFailedTurn: message.metadata.orphaned_failed_turn }
               : {}),
+            // [local patch: P-056] 只有压缩通知需要 metadata；带上它，
+            // 刷新后这条记录才能照常渲染成对话流里的分隔通知。
+            ...(message.role === "system" && message.metadata
+              ? { metadata: message.metadata as Record<string, unknown> }
+              : {}),
           };
         });
     },
@@ -2293,6 +2327,49 @@ export function ChatStateAdapterProvider({
       // DOM event so the reader pane can listen without the chat knowing it
       // exists — the same pattern the visualize prompt bridge uses.
       forwardReaderAction(event);
+      // [local patch: P-049] The backend lets the context builder's
+      // ``summarize_context`` stage through so the UI can say the history is
+      // being compressed. Announce it once when the stage starts and once
+      // when it ends — never per progress row (the summarizer emits several).
+      if (
+        event.source === "context_builder" &&
+        event.stage === "summarize_context"
+      ) {
+        const turnKey = `${effectiveKey}:${event.turn_id || ""}`;
+        if (compactionNoticeRef.current.turn !== turnKey) {
+          compactionNoticeRef.current = {
+            turn: turnKey,
+            started: false,
+            ended: false,
+            failed: false,
+            failedAnnounced: false,
+          };
+        }
+        const notice = compactionNoticeRef.current;
+        if (event.type === "error") {
+          // The summarizer still closes its stage in a ``finally``; remember
+          // the failure so the closing notice does not claim success.
+          notice.failed = true;
+          // [local patch: P-052] Announce the failure the moment the backend
+          // reports it. Waiting for ``stage_end`` misreports success when the
+          // error arrives after the stage has already closed.
+          if (!notice.failedAnnounced) {
+            notice.failedAnnounced = true;
+            notify(i18n.t("Compaction failed"), { tone: "error" });
+          }
+        } else if (event.type === "stage_start" && !notice.started) {
+          notice.started = true;
+          notify(i18n.t("Compacting conversation history…"));
+        } else if (event.type === "stage_end" && !notice.ended) {
+          notice.ended = true;
+          // [local patch: P-052] A failed summary was already announced on the
+          // error event; only the success path speaks here, so the user never
+          // sees "History compacted" for a failed attempt.
+          if (!notice.failed) {
+            notify(i18n.t("History compacted"));
+          }
+        }
+      }
       if (event.type === "session") {
         const sessionId =
           (event.metadata as { session_id?: string } | undefined)?.session_id ||

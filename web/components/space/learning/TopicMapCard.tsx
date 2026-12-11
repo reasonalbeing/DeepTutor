@@ -7,6 +7,7 @@ import { useTranslation } from 'react-i18next'
 import { CircleCheck, Route } from 'lucide-react'
 
 import type { MasteryTopic } from '@/lib/learning-api'
+import { outlineChapters } from '@/lib/mastery-outline'
 
 import { topicDisplayName } from './format'
 import { LearningCardContent } from '@/components/learning/LearningCard'
@@ -17,6 +18,11 @@ export function TopicMapCard({ topic }: { topic: MasteryTopic }) {
   const total = map.counts.total
   const mastered = map.counts.mastered
   const progress = total ? mastered / total : 0
+  const chapters = outlineChapters(map)
+  const sectionCount = chapters.reduce(
+    (sum, chapter) => sum + chapter.sections.filter((section) => !section.implicit).length,
+    0,
+  )
   const displayName = topicDisplayName(topic, t)
 
   return (
@@ -39,7 +45,10 @@ export function TopicMapCard({ topic }: { topic: MasteryTopic }) {
         />
       </div>
       <div className="flex flex-wrap gap-x-3 gap-y-1 border-t border-[var(--border)] px-4 py-3 text-[11px] text-[var(--muted-foreground)]">
-        <span>{t('{{count}} modules', { count: map.modules.length })}</span>
+        <span>{t('{{count}} chapters', { count: map.modules.length })}</span>
+        {sectionCount > 0 && (
+          <span>{t('{{count}} sections', { count: sectionCount })}</span>
+        )}
         <span>
           {mastered}/{total} {t('knowledge points')}
         </span>

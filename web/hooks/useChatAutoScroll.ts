@@ -24,6 +24,10 @@ export function useChatAutoScroll({
   const endRef = useRef<HTMLDivElement>(null);
   const shouldAutoScrollRef = useRef(true);
   const positionRef = useRef({ top: 0, height: 0, viewport: 0 });
+  // [local patch: P-027] A single in-flight frame for every pin source.
+  // Safe: it only coalesces work that was already scheduled, and is cancelled
+  // on unmount just like the old per-effect frame id.
+  const rafRef = useRef(0);
 
   const rememberPosition = useCallback((container: HTMLDivElement) => {
     positionRef.current = {
@@ -33,13 +37,52 @@ export function useChatAutoScroll({
     };
   }, []);
 
+  // [local patch: P-027] Read all geometry before the one scrollTop write.
+  // The old pin wrote scrollTop and then called rememberPosition, which read
+  // scrollHeight/scrollTop again in the same task — a forced synchronous
+  // layout on every streamed token. Safe: `top` is the same clamped value the
+  // browser produces and handleScroll already recomputes via Math.min, so the
+  // follow/release decision is unchanged.
   const pinToBottom = useCallback(() => {
     const container = containerRef.current;
     if (!container) return;
-    container.scrollTop = container.scrollHeight;
-    rememberPosition(container);
-  }, [rememberPosition]);
+    // READ phase — no DOM write has happened in this task yet.
+    const height = container.scrollHeight;
+    const viewport = container.clientHeight;
+    // WRITE phase — no geometry is read afterwards.
+    container.scrollTop = height;
+    positionRef.current = {
+      top: Math.max(0, height - viewport),
+      height,
+      viewport,
+    };
+  }, []);
 
+  // [local patch: P-027] One rAF coalesces the observer/mutation signals that
+  // arrive in a burst into a single pin. The follow flag is read at flush time,
+  // exactly as the old ResizeObserver callback did. Safe: only redundant
+  // frames are dropped; "follow only while at the live end" is still decided
+  // by the same unchanged gesture logic, and the synchronous commit pin above
+  // is untouched.
+  const flush = useCallback(() => {
+    rafRef.current = 0;
+    const container = containerRef.current;
+    if (!container) return;
+    if (shouldAutoScrollRef.current) pinToBottom();
+    else rememberPosition(container);
+  }, [pinToBottom, rememberPosition]);
+
+  const schedule = useCallback(() => {
+    if (rafRef.current) return;
+    rafRef.current = requestAnimationFrame(flush);
+  }, [flush]);
+
+  // [local patch: P-027] The synchronous pin boundary is deliberately kept:
+  // existing behaviour (and the scroll regression tests) require the live end
+  // to be in view immediately when a message/token commits. What changed is
+  // the *body* of that pin — it now reads geometry once and writes once, with
+  // no read after the write, instead of triggering a forced reflow per token.
+  // Safe: same guard, same dependency set, same scrollTop, same follow flag.
   useLayoutEffect(() => {
     if (hasMessages && shouldAutoScrollRef.current) pinToBottom();
   }, [pinToBottom, hasMessages, isStreaming, messageCount,
@@ -68,15 +111,6 @@ export function useChatAutoScroll({
     if (!hasMessages) return;
     const container = containerRef.current;
     if (!container) return;
-    let rafId = 0;
-    const schedule = () => {
-      if (rafId) return;
-      rafId = requestAnimationFrame(() => {
-        rafId = 0;
-        if (shouldAutoScrollRef.current) pinToBottom();
-        else rememberPosition(container);
-      });
-    };
     // A scrollport's own box does not grow with scrollHeight. Observe its
     // content children too: main chat has a wrapper, PartnerChat has rows.
     const observed = new Set<Element>();
@@ -129,9 +163,9 @@ export function useChatAutoScroll({
       container.removeEventListener("touchmove", onTouchMove);
       container.removeEventListener("keydown", onKeyDown);
       container.removeEventListener("pointerdown", onPointerDown, true);
-      if (rafId) cancelAnimationFrame(rafId);
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
     };
-  }, [hasMessages, pinToBottom, rememberPosition]);
+  }, [hasMessages, schedule]);
 
   const scrollToBottom = useCallback((_behavior: ScrollBehavior) => {
     void _behavior;

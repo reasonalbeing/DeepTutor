@@ -21,9 +21,11 @@ from deeptutor.services.llm.types import StreamOutcome
 from deeptutor.services.prompt.language import language_label
 from deeptutor.services.session.context_builder import (
     ContextBuilder,
+    MemoryTruncated,
     _count_model_context_tokens,
     build_history_text,
     count_tokens,
+    is_compaction_notice,
 )
 from deeptutor.services.session.model_history import (
     history_groups,
@@ -47,10 +49,11 @@ MEMORY_NOTICE = (
 )
 
 
-# A truncated reply is deterministic for a given model and output limit: the
-# next turn would pay the same wait (tens of seconds on a reasoning model) and
-# fail the same way. Remember it for a while instead of retrying every turn.
-_TRUNCATION_BACKOFF_SECONDS = 15 * 60
+# [local patch: P-056] A truncated reply was remembered for 15 minutes, which
+# blocked the next turns from even retrying after a single truncation. The
+# summary budget fix (below) addresses the root cause, so the guard is only a
+# short circuit breaker now: skip one retry window, then try again.
+_TRUNCATION_BACKOFF_SECONDS = 60
 _TRUNCATION_BACKOFF_MAX = 256
 _truncation_backoff: OrderedDict[tuple[str, str, int], float] = OrderedDict()
 
@@ -60,8 +63,9 @@ _truncation_backoff: OrderedDict[tuple[str, str, int], float] = OrderedDict()
 _REQUEST_RESERVE = 64
 
 
-class MemoryTruncated(ValueError):
-    """The provider cut the tutoring memory off at its output limit."""
+# [local patch: P-056] ``MemoryTruncated`` used to be defined here; it now lives
+# in ``services/session/context_builder.py`` so the shared summarize retry can
+# catch it without a circular import (this module imports that one).
 
 
 def _backoff_active(key: tuple[str, str, int]) -> bool:
@@ -132,6 +136,71 @@ def _memory_material(previous: str, messages: list[dict[str, Any]]) -> str:
     )
 
 
+# [local patch: P-065] A compact retry may omit only reconstructible directory
+# listings. They are navigation data, not learner evidence, and the exact
+# original remains in history_sources for read_source. Never touch the
+# archived user/tutor text, learning-state tool results or source reads.
+_WORKSPACE_LIST_TOOL = "workspace_list"
+_FOCUS_MIN_SAVED_CHARS = 512
+_WORKSPACE_LIST_OMITTED = (
+    "Workspace directory listing omitted from this compact summary retry to keep "
+    "the summary inside its output budget; the exact listing remains available in "
+    "exact recall. Treat it as navigation data, not learner evidence."
+)
+
+
+def _workspace_listing_placeholder(content: str) -> tuple[str, int] | None:
+    """Return a compact stand-in for a successful workspace listing, if safe.
+
+    Only a parsed object carrying an ``entries`` list is eligible: an error
+    string, an unknown shape or a failed call stays exactly as sent.
+    """
+    try:
+        page = json.loads(content)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(page, dict) or not isinstance(page.get("entries"), list):
+        return None
+    replacement = json.dumps(
+        {
+            "note": _WORKSPACE_LIST_OMITTED,
+            "omitted_entries": len(page["entries"]),
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    if len(replacement) >= len(content):
+        return None
+    return replacement, len(content) - len(replacement)
+
+
+def _focused_memory_material(previous: str, groups: list[list[dict[str, Any]]]) -> str | None:
+    """[local patch: P-065] Build the bounded retry source without losing IDs.
+
+    Every archive group and its ``_archive_id`` stays in the material; only the
+    body of successful ``workspace_list`` tool results is replaced by a marker.
+    Returns ``None`` when that projection does not save enough to prove the
+    retry is actually different and smaller.
+    """
+    messages = [message for group in groups for message in _archived_messages(group)]
+    saved = 0
+    for message in messages:
+        if message.get("role") != "tool" or message.get("name") != _WORKSPACE_LIST_TOOL:
+            continue
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
+        placeholder = _workspace_listing_placeholder(content)
+        if placeholder is None:
+            continue
+        replacement, gain = placeholder
+        message["content"] = replacement
+        saved += gain
+    if saved < _FOCUS_MIN_SAVED_CHARS:
+        return None
+    return _memory_material(previous, messages)
+
+
 def _memory_tokens(messages, summary):
     # Historical runtime snapshots are removed by the tutor projection. The
     # answer loop will append the current summary, so reserve it separately.
@@ -140,24 +209,71 @@ def _memory_tokens(messages, summary):
     return tokens + (_count_model_context_tokens(snapshot) if snapshot else 0)
 
 
+def _is_complete_memory_json(summary: str) -> bool:
+    """[local patch: P-061] Is this a strictly complete memory object?
+
+    ``json.loads`` rejects leading/trailing prose and cut objects. The checks
+    below are the structural minimum the later coverage/reference/size
+    validator already assumes; they deliberately do not duplicate its archive
+    coverage, known-ID or token-budget decisions.
+    """
+    try:
+        data = json.loads(summary)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(data, dict) or data.get("version") != 1:
+        return False
+    covered = data.get("covered_archive_ids")
+    if not isinstance(covered, list) or not all(isinstance(s, str) for s in covered):
+        return False
+    for section in _SECTIONS:
+        notes = data.get(section)
+        if not isinstance(notes, list):
+            return False
+        for entry in notes:
+            if not isinstance(entry, dict):
+                return False
+            note = entry.get("note")
+            if not isinstance(note, str) or not note.strip():
+                return False
+            archive_ids = entry.get("archive_ids")
+            if not isinstance(archive_ids, list) or not all(
+                isinstance(s, str) for s in archive_ids
+            ):
+                return False
+    return True
+
+
 class MasteryContextBuilder(ContextBuilder):
-    """A cost-sized history plan, not a percentage of a huge model window."""
+    """Inherits the unified history/summary plan from :class:`ContextBuilder`."""
 
-    def _history_budget(self, llm_config):
-        return min(super()._history_budget(llm_config), 20_000)
-
-    def _summary_budget(self, budget, llm_config=None):
-        return min(super()._summary_budget(budget, llm_config), 4096)
+    # [local patch: P-049] The former 20K history and 4K summary overrides were
+    # removed: mastery now uses the same budget as every other workspace mode.
+    # Only whole-exchange folding and the truncation guard below remain.
 
     def _finalize_summary(self, summary: str, summary_budget: int, outcome: StreamOutcome) -> str:
         # JSON is atomic: prose-tail trimming destroys a complete object.
-        if outcome.truncated:
-            raise MemoryTruncated(
-                "Tutoring memory: provider truncated the response at its "
-                f"{getattr(self, '_generation_limit', 8192)}-token output limit; "
-                "raise the model's max_tokens"
-            )
-        return summary
+        if not outcome.truncated:
+            return summary
+        # [local patch: P-061] A provider cap marker is a warning, not proof the
+        # payload was cut: a model can emit the closing brace and still report
+        # ``finish_reason=length``/``max_output_tokens``. Accept only a strictly
+        # complete object with the minimum structure the downstream validator
+        # expects; that validator still enforces expected archive coverage,
+        # reference integrity and the retained-size ceiling afterwards.
+        # Truncated JSON is never repaired, and any partial/invalid object still
+        # fails here as a truncation.
+        if _is_complete_memory_json(summary):
+            # The shared summarize reads ``outcome.truncated`` after this hook.
+            # Clear the cap marker only now that the payload proved complete,
+            # so it is not retried/rejected solely for the provider's status.
+            outcome.finish_reason = "stop"
+            return summary
+        raise MemoryTruncated(
+            "Tutoring memory: provider truncated the response at its "
+            f"{getattr(self, '_generation_limit', 8192)}-token output limit; "
+            "raise the model's max_tokens"
+        )
 
     def _model_tokens(self, messages, summary="", route=None):
         return _memory_tokens(
@@ -214,6 +330,9 @@ class MasteryContextBuilder(ContextBuilder):
         rows = await self.store.get_messages_for_context(
             session_id, leaf_message_id=leaf_message_id
         )
+        # [local patch: P-056] UI-only compaction notices must not become memory
+        # material (they would be archived and summarized as a fake exchange).
+        rows = [row for row in rows if not is_compaction_notice(row)]
         # The memory request also carries the prior memory and the instructions.
         # Same branch guard as ContextBuilder.build(): a watermark that is not on
         # this branch means there is no prior memory to send.
@@ -313,19 +432,59 @@ class MasteryContextBuilder(ContextBuilder):
             raise MemoryTruncated("Tutoring memory: skipped after a recent truncated response")
         # A summary task needs learning evidence, not the full tutor persona,
         # 47 tool schemas, encrypted provider reasoning or current page pixels.
+        # [local patch: P-056] The old ``min(summary_budget * 2, 8192, limit)``
+        # capped output at 8192 tokens; with ``reasoning_effort=high`` the hidden
+        # reasoning consumed the whole cap and the JSON came back cut
+        # (finish_reason=length). Follow the model's own generation limit, with
+        # 8192 as a floor (never above that limit) so small models are not
+        # raised beyond what they accept.
+        limit = getattr(self, "_generation_limit", 8192)
+        generation_budget = max(min(summary_budget * 2, limit), min(8192, limit))
+
+        # [local patch: P-065] The whole compaction (first attempt + optional
+        # focused retry + coverage/reference/size validation) runs inside one
+        # shared summarize stage. The retry source is built here because only
+        # mastery knows which archive groups must keep their coverage; the
+        # validator also runs here, before the stage can report success.
+        def retry_source() -> str | None:
+            if not groups:
+                return None
+            focused = _focused_memory_material(previous, groups)
+            if focused is None or len(focused) >= len(material):
+                # No provably safe shrink: do not repeat the same input.
+                return None
+            return focused
+
+        def postprocess_summary(summary: str) -> str:
+            return self._validate_memory_summary(
+                summary, expected=expected, summary_budget=summary_budget
+            )
+
         try:
             summary, events = await super()._summarize(
                 source_text=material,
                 summary_budget=summary_budget,
-                generation_budget=min(
-                    summary_budget * 2, 8192, getattr(self, "_generation_limit", 8192)
-                ),
+                generation_budget=generation_budget,
                 replay_request=None,
+                retry_truncation=False,
+                retry_source=retry_source,
+                postprocess_summary=postprocess_summary,
                 **kwargs,
             )
         except MemoryTruncated:
             _start_backoff(backoff_key)
             raise
+        return summary, events
+
+    def _validate_memory_summary(
+        self, summary: str, *, expected: set[str], summary_budget: int
+    ) -> str:
+        """[local patch: P-065] Enforce the original coverage/reference/size gate.
+
+        Runs inside the shared summarize stage before STAGE_END, so a rejected
+        summary is a final stage failure rather than a success followed by a
+        late error.
+        """
         try:
             data = json.loads(summary)
             if not isinstance(data, dict) or data.get("version") != 1:
@@ -363,7 +522,7 @@ class MasteryContextBuilder(ContextBuilder):
             # ignore max_tokens, so the compact payload has a hard ceiling.
             if count_tokens(result) > min(int(summary_budget * 1.5), 6144):
                 raise ValueError("Complete tutoring memory exceeded its retained budget")
-            return result, events
+            return result
         except (ValueError, TypeError) as exc:
             # ContextBuilder retries on a later turn; its watermark stays put.
             reason = "invalid JSON" if isinstance(exc, json.JSONDecodeError) else str(exc)

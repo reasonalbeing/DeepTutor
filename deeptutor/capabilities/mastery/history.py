@@ -33,6 +33,15 @@ _FIELDS = {
         "learning_stages",
         "visual_requirements",
         "sources",
+        # [local patch: P-063] teaching_plan, pending_interaction and next are
+        # often byte-identical across repeated status reads in one turn; sharing
+        # the exact repeated value saves their payload without dropping a changed
+        # plan, next step or a pending question (any unequal value stays fully
+        # inline). Large repeated next views also share through the same >=512
+        # serialized-character threshold; small next values stay verbatim.
+        "teaching_plan",
+        "pending_interaction",
+        "next",
     ),
     "mastery_build": ("map",),
     "mastery_revise": ("map",),

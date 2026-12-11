@@ -53,6 +53,13 @@ const TASK_TEXT: Record<string, { label: string; detail: string }> = {
     label: "Composer hint",
     detail: "Predicts the line you are likely to type next.",
   },
+  // [local patch: P-060] History compaction runs on a task model only, and the
+  // row says so: falling back to the chat model is not a smaller choice here,
+  // it is a different job (see NEEDS_TASK_MODEL below).
+  context_summary: {
+    label: "History compaction",
+    detail: "Shortens a long conversation's history, automatically or on demand. It runs on the background task model and has to be set up here: the chat model cannot stand in for it.",
+  },
   mastery_goal_name: {
     label: "Mastery goal names",
     detail: "Turns what you asked to learn into a short name.",
@@ -60,6 +67,11 @@ const TASK_TEXT: Record<string, { label: string; detail: string }> = {
   mastery_ask_hint: {
     label: "Study composer hint",
     detail: "Offers a question to ask about the current waypoint.",
+  },
+  // [local patch: P-014] the backend lists this kind; the page names it.
+  mastery_assessment: {
+    label: "Mastery grading",
+    detail: "Grades mastery answers and review work against the rubric.",
   },
   reading_ask_hint: {
     label: "Reading composer hint",
@@ -89,6 +101,16 @@ const GROUP_TEXT: Record<string, string> = {
   mastery: "Mastery path",
   reading: "Immersive reading",
 };
+
+/**
+ * [local patch: P-060] Tasks whose model must be a task model.
+ *
+ * History compaction rewrites what the next turn reads, so the backend refuses
+ * to run it on the chat model — an inherited pointer is not a fallback there,
+ * it is a failure. These rows keep the global task model and concrete models
+ * as options, and say so instead of offering "follow the chat model".
+ */
+const NEEDS_TASK_MODEL = new Set(["context_summary"]);
 
 type TaskChoice = NonNullable<RegistryEdit["task"]>;
 
@@ -179,12 +201,18 @@ export function TaskModelsWorkspace() {
    * One model select. `leading` is the option that heads the list — the global
    * choice offers the chat model, a task offers the global model — and doubles
    * as where an unresolvable pointer parks.
+   *
+   * `refused` marks a stored value the page cannot offer at all (see
+   * NEEDS_TASK_MODEL): the select then shows that value as itself with the
+   * sentence explaining why, so the row never reads as the fallback it is not
+   * actually set to. [local patch: P-060]
    */
   const modelSelect = (
     label: string,
     value: string,
     leading: { value: string; label: string },
     onPick: (value: string) => void,
+    refused?: string,
   ) => {
     const known = value === leading.value || rows.some((r) => r.key === value);
     return (
@@ -192,13 +220,13 @@ export function TaskModelsWorkspace() {
         aria-label={label}
         className={`${selectClass} min-w-[16rem] max-w-full py-1.5 text-[13px]`}
         disabled={applying}
-        value={known ? value : leading.value}
+        value={known || refused ? value : leading.value}
         onChange={(event) => onPick(event.target.value)}
       >
         <option value={leading.value}>{leading.label}</option>
         {!known && (
           <option value={value} disabled>
-            {t("Selected model is unavailable — choose another")}
+            {refused ?? t("Selected model is unavailable — choose another")}
           </option>
         )}
         {rows.map((row) => (
@@ -262,16 +290,35 @@ export function TaskModelsWorkspace() {
           {entry.kinds.map((kind) => {
             const text = TASK_TEXT[kind];
             const label = text ? t(text.label) : kind;
+            const value = choiceValue(task.overrides?.[kind] ?? null, GLOBAL);
+            // [local patch: P-060] A kind that must use a task model can still
+            // be stored as `inherit` (hand-edited catalog, older page). That
+            // record is not a choice this page can honour, and with the global
+            // task model itself inheriting there is no model to fall back to:
+            // both cases say so on the row rather than look configured.
+            const taskModelOnly = NEEDS_TASK_MODEL.has(kind);
+            const followsChat = taskModelOnly && value === INHERIT;
+            const noGlobalModel =
+              taskModelOnly && value === GLOBAL && globalValue === INHERIT;
             return (
               <SettingRow
                 key={kind}
                 title={label}
-                description={text ? t(text.detail) : undefined}
+                description={
+                  !text
+                    ? undefined
+                    : noGlobalModel
+                      ? `${t(text.detail)} ${t("The global task model follows the chat model, so compaction cannot run. Choose a background task model above.")}`
+                      : t(text.detail)
+                }
                 control={modelSelect(
                   label,
-                  choiceValue(task.overrides?.[kind] ?? null, GLOBAL),
+                  value,
                   { value: GLOBAL, label: t("Follow the global task model") },
-                  (value) => save(value, kind),
+                  (next) => save(next, kind),
+                  followsChat
+                    ? t("This task cannot follow the chat model — pick a background task model.")
+                    : undefined,
                 )}
               />
             );

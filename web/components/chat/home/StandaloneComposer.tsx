@@ -208,6 +208,8 @@ interface StandaloneComposerProps {
   onResourceSelectionChange?: (selection: ResourceSelection) => void;
   /** Hide the My Agents reference entry. */
   agentsAvailable?: boolean;
+  /** [local patch: P-049] Compress this conversation's history via /compact. */
+  onCompact?: () => void;
   /** Receives a function that drops text into the textarea (ask_user chips). */
   prefillInputRef?: React.MutableRefObject<((text: string) => void) | null>;
   /** Attachments handed in from outside (a quoted selection), added once per
@@ -253,6 +255,8 @@ function StandaloneComposerImpl({
   resourceSelection,
   onResourceSelectionChange,
   agentsAvailable = false,
+  // [local patch: P-049]
+  onCompact,
   prefillInputRef,
   seedAttachments = null,
   contextBudget = null,
@@ -934,6 +938,7 @@ function StandaloneComposerImpl({
         onSubagentBudgetChange={setSubagentBudget}
         personaSelection={personaSelection}
         onPersonaSelectionChange={onPersonaSelectionChange}
+        onCompact={onCompact}
         resourceCatalog={resourceCatalog}
         resourceSelection={resourceSelection}
         onResourceSelectionChange={onResourceSelectionChange}

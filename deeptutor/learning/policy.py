@@ -24,7 +24,9 @@ import time
 from deeptutor.learning.models import (
     KnowledgePoint,
     KnowledgeType,
+    LearningModule,
     LearningProgress,
+    LearningSection,
     RepetitionState,
     ReviewTask,
 )
@@ -79,17 +81,40 @@ def gate_threshold(kp_type: KnowledgeType) -> float:
     return QUANTITATIVE_GATE.get(kp_type, 0.9)
 
 
-def is_assessed_mastered(progress: LearningProgress, kp: KnowledgePoint) -> bool:
-    """Whether ``kp`` clears its mastery gate.
+def section_of(module: LearningModule, kp: KnowledgePoint) -> LearningSection | None:
+    """The section a point belongs to, or ``None`` for a legacy unsectioned point.
 
-    * MEMORY / PROCEDURE: recency-weighted accuracy ≥ the type's threshold.
-    * CONCEPT / DESIGN: a recorded qualitative pass (``mastery_assess``).
+    Sections are labels, so this is the only membership lookup; nothing reads a
+    section as though it had a mastery state of its own.
     """
+    if not kp.section_id:
+        return None
+    return next((section for section in module.sections if section.id == kp.section_id), None)
+
+
+def _native_assessed_mastered(progress: LearningProgress, kp: KnowledgePoint) -> bool:
     if not set(kp.required_visual_tasks).issubset(visual_achievements(progress, kp.id)):
         return False
     if kp.type in QUALITATIVE_TYPES:
         return bool(progress.qualitative_mastery.get(kp.id, False))
     return progress.mastery_levels.get(kp.id, 0.0) >= gate_threshold(kp.type)
+
+
+def is_assessed_mastered(progress: LearningProgress, kp: KnowledgePoint) -> bool:
+    """Whether ``kp`` clears its mastery gate through assessed evidence.
+
+    A split child may also clear it through ``inherited_mastery``: the coarse
+    objective it came from was mastered, and the child inherited that state
+    without copying the source's attempts. Inherited mastery from a learner
+    claim is not *assessed* mastery, so only ``mastery_source=system``
+    inheritance counts here.
+    """
+    if _native_assessed_mastered(progress, kp):
+        return True
+    inherited = progress.inherited_mastery.get(kp.id)
+    return bool(
+        inherited is not None and inherited.mastered and inherited.mastery_source == "system"
+    )
 
 
 def visual_achievements(progress: LearningProgress, kp_id: str) -> list[str]:
@@ -114,6 +139,11 @@ def learning_stage(progress: LearningProgress, kp_id: str) -> str:
         if item.knowledge_point_id == kp_id and not item.voided
     ]
     evidence = [item for item in progress.learning_evidence if item.knowledge_point_id == kp_id]
+    if not attempts and not evidence and progress.inherited_mastery.get(kp_id):
+        # A split child starts from inherited mastery, not from "never seen" —
+        # but it is not independent demonstration either: no attempt or
+        # evidence of its own exists. Keep the two provenances distinct.
+        return "inherited_mastered"
     if any(item.independent and item.is_correct for item in attempts) or any(
         item.assessment_type == "qualitative" and item.result == "correct" and not item.hints_used
         for item in evidence
@@ -138,10 +168,19 @@ def learning_stage(progress: LearningProgress, kp_id: str) -> str:
 
 
 def mastery_source(progress: LearningProgress, kp: KnowledgePoint) -> str:
-    """Return ``system`` or ``learner`` provenance for a cleared waypoint."""
+    """Return ``system``, ``inherited`` or ``learner`` provenance.
 
-    if is_assessed_mastered(progress, kp):
+    ``system`` means this point's own evidence cleared the gate. ``inherited``
+    means a split child carries mastery from its source point; it is a real
+    authority, not a cached score, and survives grading. A learner claim stays
+    separately labelled.
+    """
+
+    if _native_assessed_mastered(progress, kp):
         return "system"
+    inherited = progress.inherited_mastery.get(kp.id)
+    if inherited is not None and inherited.mastered:
+        return "inherited"
     if kp.id in progress.learner_mastery_overrides:
         return "learner"
     return ""
@@ -159,11 +198,25 @@ def is_mastered(progress: LearningProgress, kp: KnowledgePoint) -> bool:
 
 
 def display_mastery(progress: LearningProgress, kp: KnowledgePoint) -> float:
-    """A 0..1 number for the map UI. Qualitatively-mastered points show full;
-    otherwise the recency-weighted accuracy stands in."""
-    if kp.type in QUALITATIVE_TYPES and progress.qualitative_mastery.get(kp.id):
-        return _QUALITATIVE_PASS_DISPLAY
-    return float(progress.mastery_levels.get(kp.id, 0.0))
+    """A 0..1 number for the map UI.
+
+    A qualitatively-mastered point shows full; otherwise the recency-weighted
+    accuracy stands in. A split child never displays below the mastery it
+    inherited, so its first answer cannot make a mastered point look unlearned.
+    """
+    inherited = progress.inherited_mastery.get(kp.id)
+    native = (
+        _QUALITATIVE_PASS_DISPLAY
+        if kp.type in QUALITATIVE_TYPES and progress.qualitative_mastery.get(kp.id)
+        else float(progress.mastery_levels.get(kp.id, 0.0))
+    )
+    if inherited is not None and inherited.mastered:
+        if inherited.qualitative:
+            native = max(native, _QUALITATIVE_PASS_DISPLAY)
+        # A mastered child must never render as 0 just because it holds no
+        # score of its own; the gate it inherits is what the map shows.
+        native = max(native, float(inherited.mastery), gate_threshold(kp.type))
+    return native
 
 
 def objective_status(progress: LearningProgress, kp: KnowledgePoint) -> str:
@@ -221,6 +274,8 @@ class NextStep:
     action: str
     module_id: str = ""
     module_name: str = ""
+    section_id: str = ""
+    section_name: str = ""
     knowledge_point_id: str = ""
     knowledge_point_name: str = ""
     knowledge_point_type: str = ""
@@ -239,6 +294,8 @@ class NextStep:
             "action": self.action,
             "module_id": self.module_id,
             "module_name": self.module_name,
+            "section_id": self.section_id,
+            "section_name": self.section_name,
             "knowledge_point_id": self.knowledge_point_id,
             "knowledge_point_name": self.knowledge_point_name,
             "knowledge_point_type": self.knowledge_point_type,
@@ -265,6 +322,20 @@ def find_knowledge_point(
             if kp.id == kp_id:
                 return kp, module.id, module.name
     return None, "", ""
+
+
+def find_module(progress: LearningProgress, module_id: str) -> LearningModule | None:
+    """The chapter with *module_id*, or ``None`` — never a synthetic stand-in."""
+    return next((module for module in progress.modules if module.id == module_id), None)
+
+
+def section_name_for(progress: LearningProgress, module_id: str, kp: KnowledgePoint) -> str:
+    """Display label of the section *kp* belongs to, or ``""`` when unsectioned."""
+    module = find_module(progress, module_id)
+    if module is None:
+        return ""
+    section = section_of(module, kp)
+    return section.name if section is not None else ""
 
 
 def gate_kind(kp: KnowledgePoint) -> str:
@@ -299,6 +370,8 @@ def next_objective(
             action="answer_pending",
             module_id=module_id or pending.module_id,
             module_name=module_name,
+            section_id=kp.section_id if kp else "",
+            section_name=(section_name_for(progress, module_id, kp) if kp and module_id else ""),
             knowledge_point_id=pending.knowledge_point_id,
             knowledge_point_name=kp.name if kp else "",
             knowledge_point_type=kp.type.value if kp else "",
@@ -326,6 +399,8 @@ def next_objective(
                 action="review",
                 module_id=module_id,
                 module_name=module_name,
+                section_id=kp.section_id,
+                section_name=section_name_for(progress, module_id, kp),
                 knowledge_point_id=kp.id,
                 knowledge_point_name=kp.name,
                 knowledge_point_type=kp.type.value,
@@ -359,6 +434,8 @@ def next_objective(
                 action=action,
                 module_id=module.id,
                 module_name=module.name,
+                section_id=kp.section_id,
+                section_name=section_name_for(progress, module.id, kp),
                 knowledge_point_id=kp.id,
                 knowledge_point_name=kp.name,
                 knowledge_point_type=kp.type.value,
@@ -388,48 +465,114 @@ def next_objective(
     return NextStep(action="complete", reason="All objectives are mastered and no reviews are due.")
 
 
+def _section_status(points: list[dict]) -> str:
+    if not points:
+        return "new"
+    if all(point["status"] == "mastered" for point in points):
+        return "complete"
+    if any(point["status"] in {"mastered", "learning"} for point in points):
+        return "learning"
+    return "new"
+
+
+def _objective_payload(
+    progress: LearningProgress, kp: KnowledgePoint, module: LearningModule
+) -> dict:
+    status = objective_status(progress, kp)
+    inherited = progress.inherited_mastery.get(kp.id)
+    section = section_of(module, kp)
+    return {
+        "id": kp.id,
+        "name": kp.name,
+        "type": kp.type.value,
+        "section_id": kp.section_id,
+        "section_name": section.name if section is not None else "",
+        "prerequisite_ids": list(kp.prerequisite_ids),
+        "topic_source_ids": list(kp.topic_source_ids),
+        "status": status,
+        "mastery": round(display_mastery(progress, kp), 3),
+        "mastery_source": mastery_source(progress, kp),
+        # Two separate provenances, so a report never has to imply that a
+        # split child was answered itself when it inherited the gate.
+        "mastery_earned": bool(
+            _native_assessed_mastered(progress, kp) or kp.id in progress.learner_mastery_overrides
+        ),
+        "mastery_inherited": bool(inherited is not None and inherited.mastered),
+        "inherited_from": inherited.source_point_id if inherited is not None else "",
+        "inherited_source": inherited.mastery_source if inherited is not None else "",
+        "override_note": (
+            progress.learner_mastery_overrides[kp.id].note
+            if kp.id in progress.learner_mastery_overrides
+            else ""
+        ),
+        "deferred": kp.id in progress.deferred_objectives,
+    }
+
+
 def map_summary(progress: LearningProgress, *, now: float | None = None) -> dict:
     """A compact, render-ready snapshot of the whole path for the tutor's
-    ``mastery_status`` tool and the dashboard."""
+    ``mastery_status`` tool and the dashboard.
+
+    Chapters (``modules``) and sections aggregate their children for display;
+    they never gate anything. Each count is derived from knowledge points, and
+    ``sections[].knowledge_points`` is the same payload as the flat mirror, so
+    readers that understand the three-level tree never need to double-count.
+    """
     counts = {"mastered": 0, "learning": 0, "new": 0, "total": 0}
     modules_out: list[dict] = []
     for module in sorted(progress.modules, key=lambda m: m.order):
-        kps_out: list[dict] = []
+        kps_out = [_objective_payload(progress, kp, module) for kp in module.knowledge_points]
         mastered = 0
-        for kp in module.knowledge_points:
-            status = objective_status(progress, kp)
-            counts[status] += 1
+        for kp in kps_out:
+            counts[kp["status"]] += 1
             counts["total"] += 1
-            if status == "mastered":
+            if kp["status"] == "mastered":
                 mastered += 1
-            kps_out.append(
-                {
-                    "id": kp.id,
-                    "name": kp.name,
-                    "type": kp.type.value,
-                    "prerequisite_ids": list(kp.prerequisite_ids),
-                    "topic_source_ids": list(kp.topic_source_ids),
-                    "status": status,
-                    "mastery": round(display_mastery(progress, kp), 3),
-                    "mastery_source": mastery_source(progress, kp),
-                    "override_note": (
-                        progress.learner_mastery_overrides[kp.id].note
-                        if kp.id in progress.learner_mastery_overrides
-                        else ""
-                    ),
-                    "deferred": kp.id in progress.deferred_objectives,
-                }
-            )
+        sections_out: list[dict] = []
+        if module.sections:
+            seen_ids: set[str] = set()
+            for section in sorted(module.sections, key=lambda s: s.order):
+                section_points = [kp for kp in kps_out if kp["section_id"] == section.id]
+                seen_ids.add(section.id)
+                sections_out.append(
+                    {
+                        "id": section.id,
+                        "name": section.name,
+                        "order": section.order,
+                        "mastered": sum(1 for kp in section_points if kp["status"] == "mastered"),
+                        "total": len(section_points),
+                        "status": _section_status(section_points),
+                        "knowledge_points": section_points,
+                    }
+                )
+            unsectioned = [
+                kp for kp in kps_out if not kp["section_id"] or kp["section_id"] not in seen_ids
+            ]
+            if unsectioned:
+                # Legacy points in a module that has since gained sections. The
+                # frontend treats an empty id/name as the implicit section.
+                sections_out.append(
+                    {
+                        "id": "",
+                        "name": "",
+                        "order": len(sections_out),
+                        "mastered": sum(1 for kp in unsectioned if kp["status"] == "mastered"),
+                        "total": len(unsectioned),
+                        "status": _section_status(unsectioned),
+                        "knowledge_points": unsectioned,
+                    }
+                )
         modules_out.append(
             {
                 "id": module.id,
                 "name": module.name,
-                # What the module is for. Empty on outlines built before the
+                # What the chapter is for. Empty on outlines built before the
                 # field existed; every reader falls back to the name.
                 "objective": module.objective,
                 "order": module.order,
                 "mastered": mastered,
                 "total": len(module.knowledge_points),
+                "sections": sections_out,
                 "knowledge_points": kps_out,
             }
         )
@@ -520,17 +663,30 @@ def objective_report(
         None,
     )
     moment = time.time() if now is None else now
+    section = None
+    for module in progress.modules:
+        if module.id == module_id:
+            section = section_of(module, kp)
+            break
     return {
         "id": kp.id,
         "name": kp.name,
         "type": kp.type.value,
         "module_id": module_id,
         "module_name": module_name,
+        "section_id": kp.section_id,
+        "section_name": section.name if section is not None else "",
         "status": objective_status(progress, kp),
         "gate": gate_kind(kp),
         "mastered": is_mastered(progress, kp),
         "assessed_mastered": is_assessed_mastered(progress, kp),
         "mastery_source": mastery_source(progress, kp),
+        "mastery_inherited": bool(kp.id in progress.inherited_mastery),
+        "inherited_from": (
+            progress.inherited_mastery[kp.id].source_point_id
+            if kp.id in progress.inherited_mastery
+            else ""
+        ),
         "override_note": (
             progress.learner_mastery_overrides[kp_id].note
             if kp_id in progress.learner_mastery_overrides
@@ -575,6 +731,9 @@ __all__ = [
     "objective_report",
     "due_reviews",
     "find_knowledge_point",
+    "find_module",
+    "section_name_for",
+    "section_of",
     "next_objective",
     "map_summary",
     "path_display_name",

@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+import copy
 import hashlib
 import inspect
+import random
 import re
 import secrets
 import string
@@ -30,7 +32,11 @@ from deeptutor.services.llm.capabilities import (
 )
 from deeptutor.services.llm.exceptions import LLMConfigError, LLMOperationPaused
 from deeptutor.services.llm.openai_http_client import openai_sdk_client_kwargs
-from deeptutor.services.llm.provider_core.base import LLMProvider, LLMResponse, ToolCallRequest
+from deeptutor.services.llm.provider_core.base import (
+    LLMProvider,
+    LLMResponse,
+    ToolCallRequest,
+)
 from deeptutor.services.llm.provider_core.openai_responses import (
     ToolArgsDeltaHook,
     adapt_chat_kwargs_to_responses,
@@ -75,7 +81,9 @@ _ALLOWED_MSG_KEYS = frozenset(
 )
 _ALNUM = string.ascii_letters + string.digits
 
-_INTERNAL_RESPONSE_STATE_KEYS = frozenset({"_provider_response_state", "_responses_output_items"})
+_INTERNAL_RESPONSE_STATE_KEYS = frozenset(
+    {"_provider_response_state", "_responses_output_items"}
+)
 
 _RESPONSES_FAILURE_THRESHOLD = 2
 _RESPONSES_PROBE_INTERVAL_S = 300.0
@@ -85,6 +93,28 @@ _RESPONSES_PROBE_INTERVAL_S = 300.0
 _SEMANTIC_SILENCE_REPORT_S = 90.0
 _INPUT_ITEM_STATUS_PARAM = re.compile(r"^input\[(0|[1-9][0-9]*)\]\.status$")
 _MAX_INPUT_ITEM_INDEX_DIGITS = len(str(sys.maxsize))
+
+# [local patch: P-056] Transport-only retry ladder for ``responses.create``.
+# A create that dies mid-handshake has an unknown outcome, but the previous
+# behaviour (pause the turn at once) made a single flaky read fatal. Retry the
+# idempotent create (``store: False``), backing off 2/4/8/16/30s with +/-20%
+# jitter, and report every attempt instead of swallowing the cause.
+_CREATE_TRANSPORT_RETRY_DELAYS: tuple[float, ...] = (2.0, 4.0, 8.0, 16.0, 30.0)
+# Every retry re-sends a byte-identical body: measured on the flaky relay,
+# lowering ``reasoning.effort`` gave no first-byte gain (high and minimal both
+# hung 26-41s before ERROR_SEM_TIMEOUT), so only the fault window mattered.
+# Failed creates are not billed by the relay, so repeating the same request is
+# free; it is the *wall clock* that must stay bounded.
+_CREATE_TRANSPORT_TOTAL_CAP_S = 90.0
+
+
+def _body_effort(body: dict[str, Any]) -> str | None:
+    reasoning = body.get("reasoning")
+    if isinstance(reasoning, dict):
+        value = reasoning.get("effort")
+        if isinstance(value, str) and value:
+            return value
+    return None
 
 
 def _short_tool_id() -> str:
@@ -172,7 +202,11 @@ def _provider_state_output_items(message: dict[str, Any]) -> list[dict[str, Any]
         legacy_state = normalize_provider_response_state(
             {"responses_output_items": message.get("_responses_output_items")}
         )
-        items = legacy_state.get("responses_output_items") if legacy_state is not None else None
+        items = (
+            legacy_state.get("responses_output_items")
+            if legacy_state is not None
+            else None
+        )
     if not isinstance(items, list):
         return []
     return [dict(item) for item in items if isinstance(item, dict)]
@@ -471,7 +505,9 @@ class OpenAICompatProvider(LLMProvider):
             if responses_api:
                 output_items = _provider_state_output_items(message)
                 if output_items:
-                    clean["_provider_response_state"] = {"responses_output_items": output_items}
+                    clean["_provider_response_state"] = {
+                        "responses_output_items": output_items
+                    }
             else:
                 # Replay the round's own reasoning on the assistant turn that
                 # produced it. A thinking model's provider rejects a history
@@ -487,8 +523,12 @@ class OpenAICompatProvider(LLMProvider):
                 # their own names. Every one of them lost its reasoning the
                 # moment a turn replayed history, while the *same* round
                 # inside one turn kept it (the loop sets the field directly).
-                state = normalize_provider_response_state(message.get("_provider_response_state"))
-                reasoning_content = state.get("reasoning_content") if state is not None else None
+                state = normalize_provider_response_state(
+                    message.get("_provider_response_state")
+                )
+                reasoning_content = (
+                    state.get("reasoning_content") if state is not None else None
+                )
                 if isinstance(reasoning_content, str) and reasoning_content:
                     clean.setdefault("reasoning_content", reasoning_content)
             prepared.append(clean)
@@ -592,7 +632,9 @@ class OpenAICompatProvider(LLMProvider):
 
         if tools:
             kwargs["tools"] = tools
-            kwargs["tool_choice"] = self._effective_tool_choice(tool_choice, model) or "auto"
+            kwargs["tool_choice"] = (
+                self._effective_tool_choice(tool_choice, model) or "auto"
+            )
 
         return kwargs
 
@@ -631,7 +673,9 @@ class OpenAICompatProvider(LLMProvider):
         model: str | None,
         reasoning_effort: str | None,
     ) -> bool:
-        circuit_key = _responses_circuit_key(model, self.default_model, reasoning_effort)
+        circuit_key = _responses_circuit_key(
+            model, self.default_model, reasoning_effort
+        )
         failures = self._responses_failures.get(circuit_key, 0)
         if failures >= _RESPONSES_FAILURE_THRESHOLD:
             tripped_at = self._responses_tripped_at.get(circuit_key, 0.0)
@@ -658,15 +702,23 @@ class OpenAICompatProvider(LLMProvider):
             if isinstance(tool, dict) and tool.get("type") == "function"
         )
 
-    def _record_responses_failure(self, model: str | None, reasoning_effort: str | None) -> None:
-        circuit_key = _responses_circuit_key(model, self.default_model, reasoning_effort)
+    def _record_responses_failure(
+        self, model: str | None, reasoning_effort: str | None
+    ) -> None:
+        circuit_key = _responses_circuit_key(
+            model, self.default_model, reasoning_effort
+        )
         failures = self._responses_failures.get(circuit_key, 0) + 1
         self._responses_failures[circuit_key] = failures
         if failures >= _RESPONSES_FAILURE_THRESHOLD:
             self._responses_tripped_at[circuit_key] = time.monotonic()
 
-    def _record_responses_success(self, model: str | None, reasoning_effort: str | None) -> None:
-        circuit_key = _responses_circuit_key(model, self.default_model, reasoning_effort)
+    def _record_responses_success(
+        self, model: str | None, reasoning_effort: str | None
+    ) -> None:
+        circuit_key = _responses_circuit_key(
+            model, self.default_model, reasoning_effort
+        )
         self._responses_failures.pop(circuit_key, None)
         self._responses_tripped_at.pop(circuit_key, None)
 
@@ -675,7 +727,8 @@ class OpenAICompatProvider(LLMProvider):
         parameter = _get(fields, "param")
         match = (
             _INPUT_ITEM_STATUS_PARAM.fullmatch(parameter)
-            if _get(fields, "code") == "unknown_parameter" and isinstance(parameter, str)
+            if _get(fields, "code") == "unknown_parameter"
+            and isinstance(parameter, str)
             else None
         )
         if match is None:
@@ -733,7 +786,9 @@ class OpenAICompatProvider(LLMProvider):
     def _responses_body_without_prompt_cache(body: dict[str, Any]) -> dict[str, Any]:
         """Strip explicit-cache fields for a provider that rejected them."""
 
-        sanitized = {key: value for key, value in body.items() if key != "prompt_cache_options"}
+        sanitized = {
+            key: value for key, value in body.items() if key != "prompt_cache_options"
+        }
         input_items = body.get("input")
         if not isinstance(input_items, list):
             return sanitized
@@ -781,16 +836,22 @@ class OpenAICompatProvider(LLMProvider):
         model_name = str(body.get("model") or self.default_model).strip().lower()
         request_body = body
         if model_name in self._responses_without_message_status_models:
-            request_body = self._responses_body_without_input_message_status(body) or body
+            request_body = (
+                self._responses_body_without_input_message_status(body) or body
+            )
         try:
-            return await self._create_with_key_rotation(self._client.responses.create, request_body)
+            return await self._create_with_key_rotation(
+                self._client.responses.create, request_body
+            )
         except Exception as exc:
             if self._is_prompt_cache_rejection(exc):
                 return await self._retry_without_prompt_cache(model_name, request_body)
             item_index = self._rejected_input_item_status_index(exc)
             if item_index is None:
                 raise
-            retry_body = self._responses_body_without_input_message_status(request_body, item_index)
+            retry_body = self._responses_body_without_input_message_status(
+                request_body, item_index
+            )
             if retry_body is None:
                 raise
             self._responses_without_message_status_models.add(model_name)
@@ -803,12 +864,128 @@ class OpenAICompatProvider(LLMProvider):
                     raise
                 return await self._retry_without_prompt_cache(model_name, retry_body)
 
-    async def _retry_without_prompt_cache(self, model_name: str, body: dict[str, Any]) -> Any:
+    async def _retry_without_prompt_cache(
+        self, model_name: str, body: dict[str, Any]
+    ) -> Any:
         """Retry once without explicit cache fields and remember the refusal."""
 
         self._responses_without_prompt_cache_models.add(model_name)
+        # [local patch: P-058] 失败时可能没有最终 response，留一条不含错误正文
+        # 的取证日志（只有模型名与固定说明）。
+        logger.warning(
+            "responses.create rejected explicit prompt cache for model={}; "
+            "fallback sent without cache fields; explicit cache disabled for "
+            "this provider instance",
+            model_name,
+        )
         fallback = self._responses_body_without_prompt_cache(body)
-        return await self._create_with_key_rotation(self._client.responses.create, fallback)
+        return await self._create_with_key_rotation(
+            self._client.responses.create, fallback
+        )
+
+    async def _create_responses_stream_with_transport_retry(
+        self,
+        build_body: Callable[[], dict[str, Any]],
+    ) -> tuple[Any, dict[str, Any]]:
+        """[local patch: P-056] Create the streaming response, retrying transport
+        failures up to 5 times (6 attempts total).
+
+        ``build_body()`` is called **once**; every attempt then sends a deep
+        copy of that body, so retries are byte-identical (the SDK may backfill
+        fields on the dict it receives, hence the copy). The whole ladder is
+        capped at 90s of wall clock — the cap is checked *before* sleeping, so
+        no delay is shortened or extended by it. Returns ``(stream, body)``.
+        Non-transport errors are raised immediately; a final transport failure
+        becomes ``LLMOperationPaused`` with the last error class and attempt
+        count in the reason (the old code used ``from None`` and lost both).
+        """
+        # Imported here (not at module scope) to keep this module's import graph
+        # identical for callers that only need the provider core.
+        from deeptutor.services.llm.request_compat import is_transient_transport_error
+
+        delays = _CREATE_TRANSPORT_RETRY_DELAYS
+        attempts = len(delays) + 1
+        cap = _CREATE_TRANSPORT_TOTAL_CAP_S
+        base_body = build_body()
+        last_exc: BaseException | None = None
+        started_all = time.monotonic()
+        for attempt in range(1, attempts + 1):
+            # [local patch: P-056] identical request every time (fresh copy so a
+            # previous attempt's SDK backfill cannot leak into the next one).
+            body = copy.deepcopy(base_body)
+            effort = _body_effort(body) or "none"
+            started = time.monotonic()
+            try:
+                stream = await self._create_responses_with_status_retry(body)
+            except Exception as exc:
+                elapsed = time.monotonic() - started
+                if not is_transient_transport_error(exc):
+                    raise
+                last_exc = exc
+                if attempt >= attempts:
+                    logger.warning(
+                        "responses.create transport failure after {} attempt(s): "
+                        "last={} elapsed={:.1f}s effort={}",
+                        attempt,
+                        type(exc).__name__,
+                        elapsed,
+                        effort,
+                    )
+                    raise LLMOperationPaused(
+                        "the create outcome is unknown "
+                        f"(last error: {type(exc).__name__}, attempts: {attempt})"
+                    ) from exc
+                delay = delays[attempt - 1] * random.uniform(0.8, 1.2)
+                spent = time.monotonic() - started_all
+                if spent + delay > cap:
+                    # [local patch: P-056] Do not retry: the next attempt would
+                    # push past the 90s budget (checked before sleeping, so the
+                    # cap never trims or pads a delay).
+                    logger.warning(
+                        "responses.create transport failure: giving up after {} attempt(s) "
+                        "in {:.1f}s (next delay {:.1f}s would exceed the {:.0f}s cap); "
+                        "last={} effort={}",
+                        attempt,
+                        spent,
+                        delay,
+                        cap,
+                        type(exc).__name__,
+                        effort,
+                    )
+                    raise LLMOperationPaused(
+                        "the create outcome is unknown "
+                        f"(last error: {type(exc).__name__}, attempts: {attempt})"
+                    ) from exc
+                logger.warning(
+                    "responses.create attempt {}/{} failed: {} elapsed={:.1f}s "
+                    "cumulative={:.1f}s effort={}; retrying in {:.1f}s",
+                    attempt,
+                    attempts,
+                    type(exc).__name__,
+                    elapsed,
+                    spent,
+                    effort,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+            else:
+                if attempt > 1:
+                    logger.warning(
+                        "responses.create recovered on attempt {}/{} (effort={}, "
+                        "previous={}, elapsed={:.1f}s)",
+                        attempt,
+                        attempts,
+                        effort,
+                        type(last_exc).__name__ if last_exc is not None else "none",
+                        time.monotonic() - started,
+                    )
+                return stream, body
+        # The loop either returns, re-raises, or raises LLMOperationPaused.
+        raise LLMOperationPaused(
+            "the create outcome is unknown "
+            f"(last error: {type(last_exc).__name__ if last_exc else 'unknown'}, "
+            f"attempts: {attempts})"
+        )
 
     @staticmethod
     def _should_fallback_from_responses_error(exc: Exception) -> bool:
@@ -882,7 +1059,9 @@ class OpenAICompatProvider(LLMProvider):
     def _names_a_tool(tool_choice: Any) -> bool:
         if not isinstance(tool_choice, dict):
             return False
-        return bool(tool_choice.get("name") or (tool_choice.get("function") or {}).get("name"))
+        return bool(
+            tool_choice.get("name") or (tool_choice.get("function") or {}).get("name")
+        )
 
     def _note_forced_tool_choice_rejected(
         self,
@@ -917,7 +1096,10 @@ class OpenAICompatProvider(LLMProvider):
             return False
         if not getattr(self, "_prompt_cache_options_supported", False):
             return False
-        if str(model_name or "").strip().lower() in self._responses_without_prompt_cache_models:
+        if (
+            str(model_name or "").strip().lower()
+            in self._responses_without_prompt_cache_models
+        ):
             return False
         spec_name = str(getattr(self._spec, "name", "") or "").lower()
         if spec_name == "openai":
@@ -927,6 +1109,74 @@ class OpenAICompatProvider(LLMProvider):
         except ValueError:
             return False
         return host == "api.openai.com"
+
+    # [local patch: P-058] 只读诊断：说明某一轮显式 prompt cache 是否真的
+    # 发到了线上。仅从最终 build 的 body 和 provider 实例状态推导，输出
+    # 纯数字/布尔/枚举，绝不带正文、端点、密钥或模型输出；也不参与任何
+    # 发送、TTL、回退或重试决策。
+    def _prompt_cache_diagnostics(self, body: dict[str, Any]) -> dict[str, Any]:
+        """[local patch: P-058] 无正文的显式缓存状态诊断。
+
+        描述的是「实际生效的请求」：模型被拒绝过显式缓存时，实例会在
+        回退里剥掉缓存字段，因此 ``explicit_cache_options_sent`` 为 False、
+        ``breakpoint_count`` 为 0。``reason`` 用固定枚举说明卡在哪一道门。
+        """
+
+        model_name = str(body.get("model") or self.default_model or "").strip().lower()
+        model_supports = bool(supports_explicit_prompt_cache(model_name))
+        sdk_supports = bool(getattr(self, "_prompt_cache_options_supported", False))
+        rejected = model_name in self._responses_without_prompt_cache_models
+
+        # 与 _supports_explicit_prompt_cache 的 binding/endpoint 分支同源判断，
+        # 这里只用于解释 reason，不改变该门控本身。
+        spec_name = str(getattr(self._spec, "name", "") or "").lower()
+        binding_supports = spec_name == "openai"
+        if not binding_supports:
+            try:
+                host = (urlsplit(self._effective_base or "").hostname or "").lower()
+            except ValueError:
+                host = ""
+            binding_supports = host == "api.openai.com"
+
+        effective = (
+            self._responses_body_without_prompt_cache(body) if rejected else body
+        )
+        explicit_sent = "prompt_cache_options" in effective
+        breakpoint_count = 0
+        input_items = effective.get("input")
+        if isinstance(input_items, list):
+            for item in input_items:
+                content = item.get("content") if isinstance(item, dict) else None
+                if not isinstance(content, list):
+                    continue
+                breakpoint_count += sum(
+                    1
+                    for block in content
+                    if isinstance(block, dict) and "prompt_cache_breakpoint" in block
+                )
+
+        if explicit_sent:
+            reason = "explicit_sent"
+        elif rejected:
+            reason = "disabled_after_rejection"
+        elif not model_supports:
+            reason = "model_unsupported"
+        elif not sdk_supports:
+            reason = "sdk_unsupported"
+        elif not binding_supports:
+            reason = "binding_unsupported"
+        else:
+            reason = "no_durable_breakpoint"
+
+        return {
+            "wire_api": "responses",
+            "model_supports_explicit": model_supports,
+            "sdk_supports_explicit": sdk_supports,
+            "explicit_cache_disabled_after_rejection": rejected,
+            "explicit_cache_options_sent": explicit_sent,
+            "breakpoint_count": breakpoint_count,
+            "reason": reason,
+        }
 
     def _build_responses_body(
         self,
@@ -943,7 +1193,9 @@ class OpenAICompatProvider(LLMProvider):
             model_name = model_name.split("/")[-1]
 
         instructions, input_items = convert_messages(
-            self._sanitize_messages(self._sanitize_empty_content(messages), responses_api=True)
+            self._sanitize_messages(
+                self._sanitize_empty_content(messages), responses_api=True
+            )
         )
         body: dict[str, Any] = {
             "model": model_name,
@@ -977,7 +1229,8 @@ class OpenAICompatProvider(LLMProvider):
                 native_web_search=self._uses_native_web_search(model, tools),
             )
             body["tool_choice"] = (
-                convert_tool_choice(self._effective_tool_choice(tool_choice, model)) or "auto"
+                convert_tool_choice(self._effective_tool_choice(tool_choice, model))
+                or "auto"
             )
         return body
 
@@ -1034,7 +1287,9 @@ class OpenAICompatProvider(LLMProvider):
             return LLMResponse(content=response, finish_reason="stop")
 
         if not response.choices:
-            return LLMResponse(content="Error: API returned empty choices.", finish_reason="error")
+            return LLMResponse(
+                content="Error: API returned empty choices.", finish_reason="error"
+            )
 
         choice = response.choices[0]
         msg = choice.message
@@ -1061,7 +1316,10 @@ class OpenAICompatProvider(LLMProvider):
                     id=_short_tool_id(),
                     name=tc.function.name,
                     arguments=args if isinstance(args, dict) else {},
-                    provider_specific_fields=getattr(tc, "provider_specific_fields", None) or None,
+                    provider_specific_fields=getattr(
+                        tc, "provider_specific_fields", None
+                    )
+                    or None,
                     function_provider_specific_fields=(
                         getattr(tc.function, "provider_specific_fields", None) or None
                     ),
@@ -1139,7 +1397,9 @@ class OpenAICompatProvider(LLMProvider):
                 ToolCallRequest(
                     id=b["id"] or _short_tool_id(),
                     name=b["name"],
-                    arguments=json_repair.loads(b["arguments"]) if b["arguments"] else {},
+                    arguments=json_repair.loads(b["arguments"])
+                    if b["arguments"]
+                    else {},
                 )
                 for _, b in sorted(tc_bufs.items())
             ],
@@ -1155,9 +1415,13 @@ class OpenAICompatProvider(LLMProvider):
             or getattr(e, "body", None)
             or getattr(getattr(e, "response", None), "text", None)
         )
-        body_text = body if isinstance(body, str) else str(body) if body is not None else ""
+        body_text = (
+            body if isinstance(body, str) else str(body) if body is not None else ""
+        )
         msg = (
-            f"Error: {body_text.strip()[:500]}" if body_text.strip() else f"Error calling LLM: {e}"
+            f"Error: {body_text.strip()[:500]}"
+            if body_text.strip()
+            else f"Error calling LLM: {e}"
         )
         return LLMResponse(content=msg, finish_reason="error")
 
@@ -1231,7 +1495,9 @@ class OpenAICompatProvider(LLMProvider):
                 reasoning_effort,
                 tool_choice,
             )
-            request_kwargs.update({k: v for k, v in extra_kwargs.items() if v is not None})
+            request_kwargs.update(
+                {k: v for k, v in extra_kwargs.items() if v is not None}
+            )
             try:
                 return self._parse(
                     await self._create_with_key_rotation(
@@ -1242,8 +1508,12 @@ class OpenAICompatProvider(LLMProvider):
                 if request_kwargs.get(
                     "response_format"
                 ) is not None and self._is_response_format_error(exc):
-                    binding = self._provider_name or (self._spec.name if self._spec else "openai")
-                    disable_response_format_at_runtime(binding, request_kwargs.get("model"))
+                    binding = self._provider_name or (
+                        self._spec.name if self._spec else "openai"
+                    )
+                    disable_response_format_at_runtime(
+                        binding, request_kwargs.get("model")
+                    )
                     retry_kwargs = dict(request_kwargs)
                     retry_kwargs.pop("response_format", None)
                     return self._parse(
@@ -1306,31 +1576,36 @@ class OpenAICompatProvider(LLMProvider):
             tool_choice,
         )
         request_kwargs.update({k: v for k, v in extra_kwargs.items() if v is not None})
-        idle_timeout_s = 90
+        # [local patch: P-057] 90s was short enough that a large summarization
+        # prompt (62K-102K) could still be thinking when the guard fired.
+        idle_timeout_s = 240
         try:
             if self._should_use_responses_api(model, reasoning_effort, tools):
                 try:
-                    body = self._build_responses_body(
-                        messages,
-                        tools,
-                        model,
-                        max_tokens,
-                        temperature,
-                        reasoning_effort,
-                        tool_choice,
-                    )
-                    body.update(adapt_chat_kwargs_to_responses(extra_kwargs))
-                    body["stream"] = True
-                    try:
-                        stream = await self._create_responses_with_status_retry(body)
-                    except Exception as exc:
-                        from deeptutor.services.llm.request_compat import (
-                            is_transient_transport_error,
+                    # [local patch: P-056] One body, reused byte-for-byte by every
+                    # transport retry (no effort downgrade: measured no benefit).
+                    def _build_responses_stream_body() -> dict[str, Any]:
+                        attempt_body = self._build_responses_body(
+                            messages,
+                            tools,
+                            model,
+                            max_tokens,
+                            temperature,
+                            reasoning_effort,
+                            tool_choice,
                         )
+                        attempt_body.update(
+                            adapt_chat_kwargs_to_responses(extra_kwargs)
+                        )
+                        attempt_body["stream"] = True
+                        return attempt_body
 
-                        if is_transient_transport_error(exc):
-                            raise LLMOperationPaused("the create outcome is unknown") from None
-                        raise
+                    (
+                        stream,
+                        body,
+                    ) = await self._create_responses_stream_with_transport_retry(
+                        _build_responses_stream_body
+                    )
 
                     async with managed_openai_stream(stream):
                         progress = _SemanticProgress()
@@ -1338,23 +1613,31 @@ class OpenAICompatProvider(LLMProvider):
                         # The acquired provider lease and current account own this operation.
                         # Stored official Responses alone support the first recovery adapter.
                         from deeptutor.multi_user.paths import get_account_path_service
-                        from deeptutor.services.workspace.context import current_workspace_id
+                        from deeptutor.services.workspace.context import (
+                            current_workspace_id,
+                        )
 
                         def owner():
                             return (
                                 str(get_account_path_service().get_user_root()),
                                 current_workspace_id(),
                                 id(self._client),
-                                str(getattr(self._client, "base_url", self._effective_base)),
+                                str(
+                                    getattr(
+                                        self._client, "base_url", self._effective_base
+                                    )
+                                ),
                                 getattr(self._client, "api_key", None),
                             )
 
                         endpoint = str(
-                            getattr(self._client, "base_url", self._effective_base) or ""
+                            getattr(self._client, "base_url", self._effective_base)
+                            or ""
                         ).rstrip("/")
                         retrieve = (
                             getattr(self._client.responses, "retrieve", None)
-                            if body.get("store") is True and endpoint == "https://api.openai.com/v1"
+                            if body.get("store") is True
+                            and endpoint == "https://api.openai.com/v1"
                             else None
                         )
 
@@ -1400,7 +1683,8 @@ class OpenAICompatProvider(LLMProvider):
                         ) -> None:
                             if kind == "output_item":
                                 if not any(
-                                    item.get("id") and item.get("id") == payload.get("id")
+                                    item.get("id")
+                                    and item.get("id") == payload.get("id")
                                     for item in native_output_items
                                 ):
                                     if payload not in native_output_items:
@@ -1424,7 +1708,10 @@ class OpenAICompatProvider(LLMProvider):
                             on_provider_event=_collect_provider_event,
                             on_tool_args_delta=_progress_tool_args,
                         )
-                        if not any(item.get("type") == "reasoning" for item in native_output_items):
+                        if not any(
+                            item.get("type") == "reasoning"
+                            for item in native_output_items
+                        ):
                             native_output_items = [
                                 item
                                 for item in native_output_items
@@ -1437,14 +1724,21 @@ class OpenAICompatProvider(LLMProvider):
                             finish_reason=finish_reason,
                             usage=usage,
                             reasoning_content=reasoning_content,
-                            provider_specific_fields=(
-                                {
-                                    "native_output_items": native_output_items,
-                                    "citations": native_citations,
-                                }
-                                if native_output_items or native_citations
-                                else {}
-                            ),
+                            provider_specific_fields={
+                                # [local patch: P-058] 无正文缓存状态诊断，
+                                # 仅数字/布尔/枚举。
+                                "prompt_cache_diagnostics": (
+                                    self._prompt_cache_diagnostics(body)
+                                ),
+                                **(
+                                    {
+                                        "native_output_items": native_output_items,
+                                        "citations": native_citations,
+                                    }
+                                    if native_output_items or native_citations
+                                    else {}
+                                ),
+                            },
                         )
                 except LLMOperationPaused:
                     raise
@@ -1468,8 +1762,12 @@ class OpenAICompatProvider(LLMProvider):
                 if request_kwargs.get(
                     "response_format"
                 ) is not None and self._is_response_format_error(exc):
-                    binding = self._provider_name or (self._spec.name if self._spec else "openai")
-                    disable_response_format_at_runtime(binding, request_kwargs.get("model"))
+                    binding = self._provider_name or (
+                        self._spec.name if self._spec else "openai"
+                    )
+                    disable_response_format_at_runtime(
+                        binding, request_kwargs.get("model")
+                    )
                     retry_kwargs = dict(request_kwargs)
                     retry_kwargs.pop("response_format", None)
                     stream = await self._create_with_key_rotation(
@@ -1497,9 +1795,9 @@ class OpenAICompatProvider(LLMProvider):
                     if chunk.choices:
                         delta = chunk.choices[0].delta
                         if on_reasoning_delta and delta is not None:
-                            reasoning_text = getattr(delta, "reasoning_content", None) or getattr(
-                                delta, "reasoning", None
-                            )
+                            reasoning_text = getattr(
+                                delta, "reasoning_content", None
+                            ) or getattr(delta, "reasoning", None)
                             if reasoning_text:
                                 await on_reasoning_delta(reasoning_text)
                         if on_content_delta and delta is not None:
@@ -1508,7 +1806,9 @@ class OpenAICompatProvider(LLMProvider):
                                 await on_content_delta(text)
                         if on_tool_args_delta and delta is not None:
                             for tc in getattr(delta, "tool_calls", None) or []:
-                                buffered = _accumulate_streamed_tool_call(streaming_tool_args, tc)
+                                buffered = _accumulate_streamed_tool_call(
+                                    streaming_tool_args, tc
+                                )
                                 if buffered is not None and buffered["name"]:
                                     await on_tool_args_delta(
                                         buffered["id"],

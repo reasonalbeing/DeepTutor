@@ -394,6 +394,7 @@ async def test_single_module_form_keeps_its_contract(path_id):
         "module_id",
         "module_name",
         "module_objective",
+        "sections",
         "knowledge_points",
         "progress_reset",
         "map",
@@ -407,6 +408,63 @@ async def test_single_module_form_keeps_its_contract(path_id):
     assert [e.event_type for e in store.list_events(path_id, after_revision=base_revision)] == [
         "path.module_revised"
     ]
+
+
+@pytest.mark.asyncio
+async def test_section_revision_moves_points_and_preserves_identity(path_id):
+    built = await _build_three_modules(path_id)
+    base_revision = built["path_revision"]
+
+    revised = await MasteryReviseTool().execute(
+        _mastery_path_id=path_id,
+        module_id="test_path_m1",
+        add_sections=[{"name": "Proof mechanics"}],
+        rewrite=[
+            {
+                "knowledge_point_id": "test_path_m1_kp0",
+                "name": "Conjunction, disjunction and negation",
+                "section_id": "test_path_m1_s0",
+            }
+        ],
+    )
+
+    assert revised.success, revised.content
+    payload = json.loads(revised.content)
+    assert payload["sections"] == [{"id": "test_path_m1_s0", "name": "Proof mechanics", "order": 0}]
+    assert payload["knowledge_points"][0]["section_id"] == "test_path_m1_s0"
+    # A rewrite still resets progress: a new id, not the old one.
+    assert payload["knowledge_points"][0]["id"] != "test_path_m1_kp0"
+
+    progress, store = _stored_state(path_id)
+    assert progress.version == base_revision + 1
+    assert [section.name for section in progress.modules[1].sections] == ["Proof mechanics"]
+    assert all(
+        point.section_id == "test_path_m1_s0" for point in progress.modules[1].knowledge_points
+    )
+
+
+@pytest.mark.asyncio
+async def test_section_removal_is_refused_while_it_holds_points(path_id):
+    built = await _build_three_modules(path_id)
+    base_revision = built["path_revision"]
+    await MasteryReviseTool().execute(
+        _mastery_path_id=path_id,
+        module_id="test_path_m2",
+        add_sections=[{"name": "Held section"}],
+        add=[{"name": "Held point", "section_id": "test_path_m2_s0"}],
+    )
+
+    refused = await MasteryReviseTool().execute(
+        _mastery_path_id=path_id,
+        module_id="test_path_m2",
+        remove_sections=["test_path_m2_s0"],
+    )
+
+    assert refused.success is False
+    assert "cannot delete mastered work" in refused.content
+    progress, store = _stored_state(path_id)
+    assert len(progress.modules[2].knowledge_points) == 3
+    assert base_revision + 1 == progress.version
 
 
 @pytest.mark.asyncio
@@ -437,7 +495,7 @@ async def test_batch_rejects_malformed_requests(path_id):
         # An entry that changes nothing is a request to do nothing.
         (
             {"modules": [{"module_id": "test_path_m0"}]},
-            "at least one of rewrite, add or remove",
+            "at least one of rewrite, add, remove, add_sections, rewrite_sections or remove_sections",
         ),
         # Without a module_id there is nothing to revise.
         ({"modules": [{"add": [{"name": "无名模块"}]}]}, "module_id"),

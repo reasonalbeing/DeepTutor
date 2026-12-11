@@ -38,8 +38,10 @@
           "mastery_skip_question",
           "mastery_repair_question",
           "mastery_defer_objective",
+          "mastery_mark_mastered",
           "mastery_assess",
           "mastery_build",
+          "mastery_plan",
           "mastery_mode",
           "mastery_profile",
           "mastery_revise",
@@ -111,12 +113,20 @@
       "class_path": "deeptutor.capabilities.mastery.tools:MasteryDeferObjectiveTool",
       "order": 51
     },
+    "mastery_mark_mastered": {
+      "class_path": "deeptutor.capabilities.mastery.tools:MasteryMarkMasteredTool",
+      "order": 52
+    },
     "mastery_assess": {
       "class_path": "deeptutor.capabilities.mastery.tools:MasteryAssessTool",
-      "order": 52
+      "order": 53
     },
     "mastery_build": {
       "class_path": "deeptutor.capabilities.mastery.tools:MasteryBuildTool",
+      "order": 53
+    },
+    "mastery_plan": {
+      "class_path": "deeptutor.capabilities.mastery.tools:MasteryPlanTool",
       "order": 53
     },
     "mastery_mode": {

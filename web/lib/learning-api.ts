@@ -1,22 +1,59 @@
 import type { LearningOrigin } from "@/lib/learning-library";
 import { apiUrl, apiFetch } from "./api";
 
+/**
+ * A section of a chapter (backend `module`) in an outline that is being
+ * written. Optional: outlines drafted before sections existed carry their
+ * points at the chapter level, and a chapter without sections is read as one
+ * implicit section. Sections hold no mastery state; the points do.
+ */
+/** A knowledge point in an outline that is being written. */
+export interface ModuleInitPoint {
+  id: string;
+  client_ref?: string;
+  name: string;
+  type: string;
+  module_id: string;
+  /** Section this point belongs to once the chapter is split. */
+  section_id?: string;
+  prerequisite_ids?: string[];
+  prerequisite_refs?: string[];
+  topic_source_ids?: string[];
+  topic_source_refs?: string[];
+}
+
+/**
+ * A section of a chapter (backend `module`) in an outline that is being
+ * written. Optional: outlines drafted before sections existed carry their
+ * points at the chapter level, and a chapter without sections is read as one
+ * implicit section. Sections hold no mastery state; the points do.
+ */
+export interface ModuleInitSection {
+  id: string;
+  name: string;
+  order: number;
+  /** Synthesized by the editor for a chapter that was never split. */
+  implicit?: boolean;
+  knowledge_points: ModuleInitPoint[];
+}
+
 export interface ModuleInit {
   id: string;
   name: string;
   order: number;
   pass_threshold?: number;
-  knowledge_points: {
-    id: string;
-    client_ref?: string;
-    name: string;
-    type: string;
-    module_id: string;
-    prerequisite_ids?: string[];
-    prerequisite_refs?: string[];
-    topic_source_ids?: string[];
-    topic_source_refs?: string[];
-  }[];
+  /**
+   * Present for an outline that has not been split into sections, and used by
+   * older readers. When `sections` is present this is omitted from the payload,
+   * so a section-aware backend cannot count the same point twice.
+   */
+  knowledge_points?: ModuleInitPoint[];
+  /**
+   * Newer outlines group the same points under sections. When present, these
+   * sections are the chapter's structure; the write contract sends `sections`
+   * alone and never the flat mirror alongside it.
+   */
+  sections?: ModuleInitSection[];
 }
 
 export interface LearningKnowledgePoint {
@@ -80,6 +117,13 @@ export interface MapKnowledgePoint {
   deferred?: boolean;
 }
 
+export interface MapSection {
+  id: string;
+  name: string;
+  order: number;
+  knowledge_points: MapKnowledgePoint[];
+}
+
 export interface MapModule {
   id: string;
   name: string;
@@ -93,6 +137,11 @@ export interface MapModule {
   mastered: number;
   total: number;
   knowledge_points: MapKnowledgePoint[];
+  /**
+   * Sections of this chapter, when the backend has split it. A chapter without
+   * sections is read as one implicit section holding `knowledge_points`.
+   */
+  sections?: MapSection[];
 }
 
 export interface MasteryMap {
@@ -137,10 +186,19 @@ export interface BoardCard {
   type: string;
   module_id: string;
   module_name: string;
+  /** Section the card sits in, once the chapter has been split. */
+  section_id?: string;
+  section_name?: string;
   status: ObjectiveStatus;
   mastery_level: number;
   next_review_at: number | null;
   position: { column: number; row: number };
+}
+
+export interface BoardSectionRef {
+  id: string;
+  name: string;
+  order: number;
 }
 
 export interface BoardModule {
@@ -150,6 +208,8 @@ export interface BoardModule {
   mastered: number;
   total: number;
   cards: BoardCard[];
+  /** Section order and names, when the backend has split the chapter. */
+  sections?: BoardSectionRef[];
 }
 
 export interface BoardResult {
@@ -467,6 +527,9 @@ export interface TopicReview {
   knowledge_point_id: string;
   knowledge_point_name: string;
   knowledge_type: string;
+  /** Chapter and section labels, when the outline is split. */
+  chapter_name?: string;
+  section_name?: string;
   due_at: number;
   priority: number;
   due: boolean;
@@ -507,6 +570,73 @@ export interface ReviewStrategyInput {
   intervals: Record<ReviewIntervalType, number[]>;
 }
 
+// ── Teaching plan (local patch: P-055) ───────────────────────────────────
+// What each objective covers and how far to take it, as authored by the tutor.
+// Optional everywhere: paths built before the plan existed, and paths whose
+// tutor has not written one, simply have no plan. Every field inside is
+// optional too — the server clips empty ones away rather than sending blanks.
+
+/** Bloom's revised six, as the server normalises them. */
+export type TeachingDepth =
+  | "recognize"
+  | "explain"
+  | "apply"
+  | "analyze"
+  | "evaluate"
+  | "create";
+
+/** One objective's plan entry. Any subset may be missing. */
+export interface TeachingPlanPoint {
+  /** What this lesson covers, and where its boundary is. */
+  summary?: string;
+  /** How far to take it — one of `TeachingDepth`. */
+  depth?: string;
+  /** What counts as having learned it. */
+  mastery_criteria?: string;
+  /** How to teach it, when the tutor wants to say. */
+  note?: string;
+  minutes?: number;
+}
+
+/** One chapter's plan entry. */
+export interface TeachingPlanModule {
+  /** How this chapter is taught overall. */
+  strategy?: string;
+  minutes?: number;
+}
+
+/** Course-level plan. Every field is optional and may arrive empty. */
+export interface TeachingPlanCourse {
+  overview?: string;
+  strategy?: string;
+  assessment?: string[];
+  completion?: string;
+}
+
+/**
+ * The read-only plan view returned on a saved topic and on a draft.
+ *
+ * Keys of `modules`/`points` are real ids on a saved topic. On a draft they are
+ * the draft's own temporary ids, and the object must be sent back to
+ * `POST /topics` unchanged — the backend remaps those ids itself.
+ */
+export interface TeachingPlanView {
+  mode?: string;
+  course?: TeachingPlanCourse;
+  modules?: Record<string, TeachingPlanModule>;
+  points?: Record<string, TeachingPlanPoint>;
+  updated_at?: number;
+}
+
+/**
+ * A draft's plan as the draft endpoint actually returns it: `TeachingPlan`'s
+ * own dump, which puts the course fields at the top level instead of nesting
+ * them under `course`. Passed through verbatim on confirm; readers accept
+ * either shape (see `teachingPlanCourse`).
+ */
+export type TeachingPlanPayload = TeachingPlanView &
+  Partial<TeachingPlanCourse> & { version?: number };
+
 export interface MasteryTopic extends LearningOrigin {
   path_id: string;
   name: string;
@@ -519,6 +649,8 @@ export interface MasteryTopic extends LearningOrigin {
   review_settings?: MasteryReviewSettings;
   /** Null until the tutor has asked the learner about themselves. */
   learner_profile: LearnerProfile | null;
+  /** [local patch: P-055] Null on old paths and on paths without a plan. */
+  teaching_plan?: TeachingPlanView | null;
   session_count: number;
   updated_at: number;
 }
@@ -552,6 +684,12 @@ export interface TopicDraft {
   /** Regions this material justifies — scales with the documents selected. */
   module_limit?: number;
   coverage?: TopicCoverage;
+  /**
+   * [local patch: P-055] The plan the draft authored alongside the outline.
+   * Its keys are the draft's temporary ids; `createMasteryTopic` must send the
+   * object back verbatim so the backend can remap them to the saved ids.
+   */
+  teaching_plan?: TeachingPlanPayload | null;
 }
 
 export interface GenerateTopicInput {
@@ -572,6 +710,12 @@ export interface CreateTopicInput extends Omit<GenerateTopicInput, "name"> {
   emoji?: string;
   /** Empty when the outline is to be designed in the goal's first session. */
   modules: ModuleInit[];
+  /**
+   * [local patch: P-055] A draft's plan, passed through untouched: its keys are
+   * the draft's temporary ids and the server remaps them onto the ids this
+   * save assigns. Omit it and the new path starts with no plan.
+   */
+  teaching_plan?: TeachingPlanPayload | null;
 }
 
 /** Mirrors deeptutor/learning/models.py LearnerProfile. */

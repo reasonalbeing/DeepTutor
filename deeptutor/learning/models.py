@@ -78,6 +78,39 @@ class LearningStage(str, Enum):
         return cls(mapped) if mapped else None
 
 
+class LearningSection(BaseModel):
+    """A teaching section inside a chapter (``LearningModule``).
+
+    Sections are organisation only. They group knowledge points for display and
+    sequence; they never carry a mastery gate, evidence, attempts or review
+    state. Every one of those stays keyed by ``KnowledgePoint.id``. A legacy
+    outline that predates sections simply has none, which is a valid shape and
+    needs no migration.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    name: str
+    order: int = 0
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        value = str(value or "").strip()
+        if not value:
+            raise ValueError("section id must not be blank")
+        return value
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        value = str(value or "").strip()
+        if not value:
+            raise ValueError("section name must not be blank")
+        return value
+
+
 class KnowledgePoint(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -85,6 +118,10 @@ class KnowledgePoint(BaseModel):
     name: str
     type: KnowledgeType
     module_id: str
+    # Which section of the module groups this point. Empty means "unsectioned",
+    # the shape every outline written before sections existed has. The point is
+    # still the unit of teaching, assessment, mastery and review.
+    section_id: str = ""
     # Required objectives, not a presentation order. Empty on legacy paths.
     prerequisite_ids: list[str] = Field(default_factory=list)
     # Selected non-goal sources that justify this objective. They are curriculum
@@ -102,6 +139,9 @@ class LearningModule(BaseModel):
     name: str
     order: int
     pass_threshold: float = 0.7
+    # Organisation only (chapter -> section). Empty is the legacy outline and
+    # remains valid: every knowledge point is then an implicit single section.
+    sections: list[LearningSection] = Field(default_factory=list)
     # What this module is *for*, in one sentence, written when the outline was
     # designed. Two things read it: the learner, who otherwise sees a bare noun
     # where a purpose belongs, and ``mastery_revise``, which may only reshape
@@ -110,6 +150,27 @@ class LearningModule(BaseModel):
     # module name, so no migration is needed.
     objective: str = ""
     knowledge_points: list[KnowledgePoint] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_section_membership(self) -> LearningModule:
+        """Sections are labels, never a second source of truth.
+
+        The point list stays the flat, ordered mirror every reader already uses;
+        ``section_id`` on a point is its only membership link. A dangling
+        section reference is rejected here rather than silently rendered as a
+        phantom section.
+        """
+        section_ids = [section.id for section in self.sections]
+        if len(set(section_ids)) != len(section_ids):
+            raise ValueError("section ids must be unique within a module")
+        known = set(section_ids)
+        unknown = sorted({kp.section_id for kp in self.knowledge_points if kp.section_id} - known)
+        if unknown:
+            raise ValueError(
+                f"knowledge points reference unknown sections: {unknown}; "
+                "declare every section on the module first"
+            )
+        return self
 
 
 class DiagnosticResult(BaseModel):
@@ -612,6 +673,36 @@ class DeferredObjective(BaseModel):
     created_at: float = Field(default_factory=time.time)
 
 
+class InheritedMastery(BaseModel):
+    """Mastery a split child carries from the coarse objective it came from.
+
+    This is an authority, not a cached number. ``mastery_levels`` is recomputed
+    from a point's own attempts, so copying a score into it would be erased by
+    the child's first answer. A record here is independent of attempts: the
+    child was mastered because its source was, and no attempt history is copied
+    or invented. Only an explicit release removes it — grading never does.
+
+    ``source_point_id`` is the objective the split started from. For the one
+    child that keeps the old id (``keep_id`` in the split plan), the original
+    attempts, evidence, schedule and question-bank rows stay attached to that
+    id; this record still marks the inheritance so the provenance is visible.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    source_point_id: str
+    origin: Literal["split"] = "split"
+    #: Whether the source objective had actually cleared its gate at split time.
+    #: A split of an unmastered objective records nothing mastered.
+    mastered: bool = True
+    #: Provenance of that mastery: engine-assessed or the learner's own claim.
+    mastery_source: Literal["system", "learner"] = "system"
+    #: Display snapshot at split time; later native evidence may raise it.
+    mastery: float = 0.0
+    qualitative: bool = False
+    created_at: float = Field(default_factory=time.time)
+
+
 class TeachingPreference(BaseModel):
     """An explicit path-local request, independent of other preferences."""
 
@@ -636,6 +727,62 @@ class TeachingObservation(BaseModel):
     session_id: str = ""
     turn_id: str = ""
     updated_at: float = Field(default_factory=time.time)
+
+
+class PointPlan(BaseModel):
+    """What one objective covers and how far the tutor should take it.
+
+    [local patch: P-055] Advisory input, never an assessment. Kept out of
+    :class:`KnowledgePoint` so it cannot bloat the per-turn map or invalidate
+    lesson-evidence fingerprints; see ``learning.teaching_plan``.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    summary: str = Field(default="", max_length=200)
+    depth: str = Field(default="", max_length=20)
+    mastery_criteria: str = Field(default="", max_length=200)
+    note: str = Field(default="", max_length=200)
+    minutes: int = Field(default=0, ge=0, le=240)
+
+
+class ModulePlan(BaseModel):
+    """How one chapter is taught overall. Organisation only, like sections."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    strategy: str = Field(default="", max_length=240)
+    minutes: int = Field(default=0, ge=0, le=600)
+
+
+class TeachingPlan(BaseModel):
+    """A course-level plan plus per-objective entries.
+
+    Absent on every path built before this local patch, and on any path whose
+    tutor has not written one: readers treat both as "no plan" without a
+    migration.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    overview: str = Field(default="", max_length=400)
+    strategy: str = Field(default="", max_length=400)
+    assessment: list[str] = Field(default_factory=list, max_length=6)
+    completion: str = Field(default="", max_length=240)
+    modules: dict[str, ModulePlan] = Field(default_factory=dict)
+    points: dict[str, PointPlan] = Field(default_factory=dict)
+    version: int = 1
+    updated_at: float = Field(default_factory=time.time)
+
+    def has_content(self) -> bool:
+        return bool(
+            self.overview
+            or self.strategy
+            or self.assessment
+            or self.completion
+            or self.modules
+            or self.points
+        )
 
 
 class LearnerProfile(BaseModel):
@@ -742,6 +889,9 @@ class LearningProgress(BaseModel):
     # existed, and on any goal whose learner has not been asked yet — readers
     # treat both the same way, so no migration is needed.
     learner_profile: LearnerProfile | None = None
+    # [local patch: P-055] Course-level teaching plan and per-objective entries.
+    # None means "never planned", which every pre-patch path reads as.
+    teaching_plan: TeachingPlan | None = None
     # The learner-facing name of this path. Empty means "never named": the
     # display name is then derived (``policy.path_display_name``), which is how
     # every path behaved before this field existed — so an aggregate persisted
@@ -786,6 +936,10 @@ class LearningProgress(BaseModel):
     # separate provenance (``mastery_source=learner``); assessed mastery and
     # its evidence remain untouched and can take over later.
     learner_mastery_overrides: dict[str, LearnerMasteryOverride] = Field(default_factory=dict)
+    # Mastery a split child inherits from its coarse source objective. Keyed by
+    # the child's id; independent of ``mastery_levels`` so recomputing a child's
+    # score from its first attempt cannot erase it. See ``InheritedMastery``.
+    inherited_mastery: dict[str, InheritedMastery] = Field(default_factory=dict)
     # Temporarily skipped objectives. These never count as mastered; routing
     # just prefers any other eligible waypoint until only deferred ones remain.
     deferred_objectives: dict[str, DeferredObjective] = Field(default_factory=dict)
@@ -804,9 +958,13 @@ class LearningProgress(BaseModel):
 
 __all__ = [
     "LearnerProfile",
+    "TeachingPlan",
+    "PointPlan",
+    "ModulePlan",
     "KnowledgeType",
     "ErrorType",
     "LearningStage",
+    "LearningSection",
     "KnowledgePoint",
     "LearningModule",
     "DiagnosticResult",
@@ -829,6 +987,7 @@ __all__ = [
     "MasteryTopic",
     "LearnerMasteryOverride",
     "DeferredObjective",
+    "InheritedMastery",
     "ReadingActivityRecord",
     "ReadingLearningRecords",
     "ReadingProgressRecord",

@@ -428,7 +428,34 @@ class WorkspaceCatalogMixin:
         row = next((r for r in self._catalog() if r["workspace_id"] == workspace_id), None)
         if row is None or row.get("kind") not in {"workspace", "general"}:
             return ""
-        return str(row.get("instructions") or "")
+        own = str(row.get("instructions") or "")
+        return self._with_general_layer(workspace_id, own)
+
+    def _with_general_layer(self, workspace_id: str, own: str) -> str:
+        """[local patch: P-007] Treat the general workspace as a base layer.
+
+        Without this, every new content workspace starts with no instructions at
+        all, so capability notes written once in "general" silently disappear the
+        moment the user opens another workspace. The general text is prepended to
+        the workspace's own text; a workspace that already carries it verbatim
+        (legacy copies made before this layer existed) is left untouched so the
+        text is not duplicated.
+        """
+        general_id = self._builtin_id("general")
+        if workspace_id == general_id:
+            return own
+        general_row = next(
+            (r for r in self._catalog() if r["workspace_id"] == general_id), None
+        )
+        base = str((general_row or {}).get("instructions") or "").strip()
+        if not base:
+            return own
+        if base in own:
+            return own
+        merged = f"{base}\n\n{own}".strip() if own.strip() else base
+        if len(merged) > MAX_WORKSPACE_INSTRUCTIONS_CHARS:
+            merged = merged[:MAX_WORKSPACE_INSTRUCTIONS_CHARS].rstrip()
+        return merged
 
     def validate_chat_binding(
         self, workspace_id: str, *, existing: bool = False

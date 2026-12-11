@@ -229,6 +229,8 @@ def _get_llm_config_from_resolver() -> LLMConfig:
         api_format=resolved.api_format,
         reasoning_effort=resolved.reasoning_effort,
         context_window=resolved.context_window,
+        # [local patch: P-050] the model's real output cap instead of a fixed 4096.
+        max_tokens=resolved.max_tokens or 4096,
     )
 
 

@@ -9,7 +9,9 @@ import os
 from pathlib import Path
 import sys
 
+from deeptutor.api.temp_env import ensure_usable_temp
 from deeptutor.runtime.home import get_runtime_home
+
 
 # Windows: uvicorn defaults to SelectorEventLoop which does not support
 # asyncio.create_subprocess_exec.  Switch to ProactorEventLoop so that
@@ -30,6 +32,8 @@ if hasattr(sys.stderr, "reconfigure"):
 def main() -> None:
     # Runtime workspace root owns data/user/settings and generated outputs.
     project_root = get_runtime_home()
+    # [local patch: temp-dir-guard]
+    ensure_usable_temp(project_root)
     os.chdir(str(project_root))
 
     # Get port from configuration

@@ -61,7 +61,8 @@ async def build_native_history(
                 messages[: len(messages) - len(unsummarized)]
             ),
             "budget": budget,
-            "recentBudget": builder._recent_budget(budget),
+            # [local patch: P-049] recent tail is sized from the model window.
+            "recentBudget": builder._recent_budget(llm_config),
             "summaryBudget": summary_budget,
             "rebuildBudget": builder._rebuild_source_budget(llm_config),
             "language": language,

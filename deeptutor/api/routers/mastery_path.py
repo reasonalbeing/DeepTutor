@@ -11,7 +11,7 @@ import time
 import uuid
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel, Field, StrictInt
+from pydantic import BaseModel, Field, StrictInt, model_validator
 from pydantic import ValidationError as PydanticValidationError
 
 from deeptutor.learning import policy as learning_policy
@@ -21,6 +21,7 @@ from deeptutor.learning.models import (
     KnowledgeType,
     LearningModule,
     LearningProgress,
+    LearningSection,
     MasteryInteraction,
     MasteryTopic,
     ReadingLearningRecords,
@@ -36,6 +37,7 @@ from deeptutor.learning.objective_relations import (
 )
 from deeptutor.learning.service import LearningService
 from deeptutor.learning.storage import LearningStore
+from deeptutor.learning.teaching_plan import plan_payload as _plan_payload
 from deeptutor.learning.topic_generation import MAX_MODULE_LIMIT
 from deeptutor.services.settings.interface_settings import get_response_language
 from deeptutor.utils.json_parser import parse_json_response
@@ -72,18 +74,65 @@ def _parse_modules(body_modules: list[dict]) -> list[LearningModule]:
     """Parse raw module dicts into LearningModule objects (shared by init/replace)."""
     modules: list[LearningModule] = []
     for i, m in enumerate(body_modules):
+        module_id = str(m.get("id") or "").strip()
+        sections_data = m.get("sections") or []
+        sections: list[LearningSection] = []
+        section_counts: list[int] = []
+        for index, raw_section in enumerate(sections_data):
+            section_id = str((raw_section or {}).get("id") or "").strip()
+            if not section_id:
+                section_id = f"{module_id}_s{index}"
+            sections.append(
+                LearningSection(
+                    id=section_id,
+                    name=str(raw_section.get("name") or "").strip() or f"Section {index + 1}",
+                    order=int(raw_section.get("order") or index),
+                )
+            )
+            section_counts.append(len(raw_section.get("knowledge_points") or []))
         kps_data = m.get("knowledge_points", [])
+        prepared_kps = []
+        for kp_index, raw_kp in enumerate(kps_data):
+            row = dict(raw_kp)
+            if not str(row.get("id") or "").strip():
+                row["id"] = f"{module_id}_kp{kp_index}"
+            if not str(row.get("module_id") or "").strip():
+                row["module_id"] = module_id
+            prepared_kps.append(row)
         try:
-            kps = [KnowledgePoint(**kp) for kp in kps_data]
+            kps = [KnowledgePoint(**kp) for kp in prepared_kps]
         except PydanticValidationError as exc:
             raise HTTPException(
                 status_code=422,
                 detail=f"Invalid knowledge_point data in modules[{i}]: {exc.errors()}",
             ) from exc
-        # Remove knowledge_points from m to avoid duplicate argument to LearningModule.
-        m_clean = {k: v for k, v in m.items() if k != "knowledge_points"}
+        point_ids = [point.id for point in kps]
+        if len(set(point_ids)) != len(point_ids):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Duplicate knowledge_point ids in modules[{i}]: "
+                    + ", ".join(sorted({pid for pid in point_ids if point_ids.count(pid) > 1}))
+                ),
+            )
+        if sections:
+            # The request model flattened sections into the mirror in order.
+            # Reattach each point to the section its position came from.
+            position = 0
+            for section, count in zip(sections, section_counts, strict=True):
+                for _ in range(count):
+                    if position >= len(kps):
+                        break
+                    kps[position] = kps[position].model_copy(
+                        update={"section_id": section.id, "module_id": module_id}
+                    )
+                    position += 1
+            for point in kps[position:]:
+                point.section_id = ""
+        # Remove knowledge_points/sections from m to avoid duplicate arguments.
+        m_clean = {k: v for k, v in m.items() if k not in {"knowledge_points", "sections"}}
         try:
-            modules.append(LearningModule(knowledge_points=kps, **m_clean))
+            modules.append(LearningModule(sections=sections, knowledge_points=kps, **m_clean))
         except PydanticValidationError as exc:
             raise HTTPException(
                 status_code=422,
@@ -190,10 +239,26 @@ class KnowledgePointInput(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
     type: KnowledgeType = KnowledgeType.CONCEPT
     module_id: str = ""
+    section_id: str = ""
     prerequisite_ids: list[str] = Field(default_factory=list)
     prerequisite_refs: list[str] = Field(default_factory=list)
     topic_source_ids: list[str] = Field(default_factory=list)
     topic_source_refs: list[str] = Field(default_factory=list)
+
+
+class SectionInput(BaseModel):
+    """One organisational section in an outline write.
+
+    It carries its own knowledge points so the payload can mirror the displayed
+    chapter -> section -> point tree. ``ModuleInput`` flattens them into the
+    single ordered list the engine stores, which is why both shapes may arrive
+    but never disagree.
+    """
+
+    id: str | None = None
+    name: str = Field(..., min_length=1, max_length=200)
+    order: int | None = None
+    knowledge_points: list[KnowledgePointInput] = Field(default_factory=list)
 
 
 class ModuleInput(BaseModel):
@@ -202,7 +267,51 @@ class ModuleInput(BaseModel):
     order: int | None = None
     objective: str = Field(default="", max_length=300)
     pass_threshold: float = 0.7
+    sections: list[SectionInput] = Field(default_factory=list)
     knowledge_points: list[KnowledgePointInput] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _flatten_sections(self) -> ModuleInput:
+        """Expand sections into the flat mirror, rejecting duplicate identities.
+
+        Sections take precedence when present. The flat list is accepted only as
+        a mirror of the same points; a point that exists solely at the top level
+        is rejected instead of being silently dropped after save.
+        """
+        if not self.sections:
+            return self
+        flattened: list[KnowledgePointInput] = []
+        for section in self.sections:
+            for point in section.knowledge_points:
+                flattened.append(
+                    point.model_copy(update={"section_id": point.section_id or section.id or ""})
+                )
+        seen = [point.id for point in flattened if point.id]
+        duplicates = {point_id for point_id in seen if seen.count(point_id) > 1}
+        top_ids = {point.id for point in self.knowledge_points if point.id}
+        duplicates |= top_ids.intersection(seen)
+        if duplicates:
+            raise ValueError(
+                "knowledge point ids must be unique across sections and the flat list: "
+                + ", ".join(sorted(duplicates))
+            )
+        # The flat list is a mirror of the section tree. A point that exists
+        # only at the top level would be silently unreachable once sections are
+        # declared, so require it to be placed under a section instead.
+        section_keys = {(point.name.strip(), point.type) for point in flattened}
+        extras = [
+            point
+            for point in self.knowledge_points
+            if (point.id and point.id not in seen)
+            or (not point.id and (point.name.strip(), point.type) not in section_keys)
+        ]
+        if extras:
+            raise ValueError(
+                "when sections are present, every knowledge point must be inside a "
+                "section; move these into one: " + ", ".join(point.name for point in extras)
+            )
+        self.knowledge_points = flattened
+        return self
 
 
 class InitModulesRequest(BaseModel):
@@ -284,6 +393,10 @@ class ConfirmTopicRequest(GenerateTopicDraftRequest):
     # over a fourteen-document library legitimately has more than eight, and
     # this used to reject the very draft the server had just produced.
     modules: list[ModuleInput] = Field(default_factory=list, max_length=MAX_MODULE_LIMIT)
+    # [local patch: P-055] The plan the draft authored alongside the outline.
+    # Keys are the draft's ids; ``_remap_plan_ids`` translates them to the ids
+    # this save actually assigns.
+    teaching_plan: dict | None = None
 
 
 class EditTopicMapRequest(BaseModel):
@@ -328,6 +441,39 @@ def _module_payloads(modules: list[ModuleInput]) -> list[dict]:
     return [module.model_dump(mode="json") for module in modules]
 
 
+def _remap_plan_ids(
+    plan: dict,
+    draft_modules: list[ModuleInput],
+    final_modules: list[LearningModule],
+) -> dict:
+    """[local patch: P-055] Re-key a draft plan onto the ids this save assigns.
+
+    A draft cannot know the saved path id, so it names objectives
+    ``draft_m0_kp0``. Saving regenerates ids from the real path id; both lists
+    are in the same order, so a positional translation is exact.
+    """
+    module_map: dict[str, str] = {}
+    point_map: dict[str, str] = {}
+    for draft, final in zip(draft_modules, final_modules):
+        if draft.id:
+            module_map[draft.id] = final.id
+        for draft_point, final_point in zip(draft.knowledge_points, final.knowledge_points):
+            if draft_point.id:
+                point_map[draft_point.id] = final_point.id
+    remapped = dict(plan)
+    modules = plan.get("modules")
+    if isinstance(modules, dict):
+        remapped["modules"] = {
+            module_map.get(str(key), str(key)): value for key, value in modules.items()
+        }
+    points = plan.get("points")
+    if isinstance(points, dict):
+        remapped["points"] = {
+            point_map.get(str(key), str(key)): value for key, value in points.items()
+        }
+    return remapped
+
+
 def _relation_refs(
     inputs: list[ModuleInput], modules: list[LearningModule]
 ) -> dict[str, RelationRefs]:
@@ -357,12 +503,27 @@ def _review_queue(progress, *, now: float | None = None) -> list[dict]:
     moment = time.time() if now is None else now
     scheduler = scheduler_for_progress(progress)
     names = {kp.id: kp.name for module in progress.modules for kp in module.knowledge_points}
+    section_names = {
+        (module.id, section.id): section.name
+        for module in progress.modules
+        for section in module.sections
+    }
+    chapters = {
+        kp.id: (
+            module.name,
+            section_names.get((module.id, kp.section_id), ""),
+        )
+        for module in progress.modules
+        for kp in module.knowledge_points
+    }
     return [
         {
             "id": task.id,
             "knowledge_point_id": task.knowledge_point_id,
             "knowledge_point_name": names.get(task.knowledge_point_id, ""),
             "knowledge_type": task.knowledge_type.value,
+            "chapter_name": chapters.get(task.knowledge_point_id, ("", ""))[0],
+            "section_name": chapters.get(task.knowledge_point_id, ("", ""))[1],
             "due_at": task.due_at,
             "priority": task.priority,
             "due": task.due_at <= moment,
@@ -469,6 +630,15 @@ def _topic_payload_from_snapshot(
             progress.learner_profile.model_dump(mode="json")
             if progress.learner_profile is not None and not progress.learner_profile.is_empty()
             else None
+        ),
+        # [local patch: P-055] The full plan for the dashboard; the turn
+        # snapshot expands only what that turn touches.
+        "teaching_plan": _plan_payload(
+            progress.teaching_plan,
+            progress,
+            mode="dashboard",
+            include_all_points=True,
+            minimal_all=False,
         ),
         "session_count": session_count,
         "updated_at": progress.updated_at,
@@ -637,6 +807,19 @@ async def create_topic(body: ConfirmTopicRequest):
         )
     except ObjectiveRelationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if body.teaching_plan:
+        # [local patch: P-055] Persist the draft's plan in the same request, so
+        # the course page has it the moment the goal is created.
+        remapped = _remap_plan_ids(body.teaching_plan, body.modules, modules)
+        progress, _ = await asyncio.to_thread(
+            service.set_teaching_plan,
+            path_id,
+            course=body.teaching_plan,
+            modules=remapped.get("modules"),
+            points=remapped.get("points"),
+            replace=True,
+            event_type="path.planned",
+        )
     payload = await asyncio.to_thread(_topic_payload, store, path_id)
     payload["path_revision"] = progress.version
     return payload
@@ -896,6 +1079,9 @@ async def edit_topic_map(path_id: str, body: EditTopicMapRequest):
         existing_objective_ids = {
             point.id for module in progress.modules for point in module.knowledge_points
         }
+        existing_section_ids = {
+            section.id for module in progress.modules for section in module.sections
+        }
         try:
             modules = materialize_modules(
                 path_id,
@@ -903,9 +1089,7 @@ async def edit_topic_map(path_id: str, body: EditTopicMapRequest):
                 strict=True,
                 existing_module_ids=existing_module_ids,
                 existing_objective_ids=existing_objective_ids,
-                existing_objective_counts={
-                    module.id: len(module.knowledge_points) for module in progress.modules
-                },
+                existing_section_ids=existing_section_ids,
                 module_limit=MAX_MODULE_LIMIT,
             )
         except TopicGenerationError as exc:
@@ -1204,6 +1388,8 @@ async def get_progress_board(book_id: str):
                 "type": kp["type"],
                 "module_id": module["id"],
                 "module_name": module["name"],
+                "section_id": kp.get("section_id", ""),
+                "section_name": kp.get("section_name", ""),
                 "status": kp["status"],
                 "mastery_level": kp["mastery"],
                 "next_review_at": due_by_kp.get(kp["id"]),
@@ -1218,6 +1404,10 @@ async def get_progress_board(book_id: str):
                 "order": module["order"],
                 "mastered": module["mastered"],
                 "total": module["total"],
+                "sections": [
+                    {"id": section["id"], "name": section["name"], "order": section["order"]}
+                    for section in module.get("sections", [])
+                ],
                 "cards": module_cards,
             }
         )

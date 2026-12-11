@@ -1,0 +1,6 @@
+short_description: "Write the teaching plan for this mastery path: the course stance, how each chapter is taught, and what each objective covers, how deep, and what counts as understanding."
+when_to_use: "Once after the outline is built or revised; before teaching an objective that has no entry; when the learner says a part is too shallow, too deep, or out of scope."
+input_format: "{\"course\":{\"overview\":\"…\",\"strategy\":\"…\",\"assessment\":[\"…\"],\"completion\":\"…\"},\"modules\":[{\"module_id\":\"…\",\"strategy\":\"…\"}],\"points\":[{\"knowledge_point_id\":\"…\",\"summary\":\"…\",\"depth\":\"explain\",\"mastery_criteria\":\"…\"}]}; drop_point_ids removes entries, replace=true clears the plan."
+guideline: "One or two sentences per entry, never a lesson script. Leave a field empty when you have nothing worth saying; do not invent examples or misconceptions to fill it. The plan narrows what to teach and how deep, never decides mastery — the engine's gate still does — and the learner's current explicit request outranks it. Use exact ids from mastery_status."
+note: "Write tool; available in outline and study modes, not in review."
+phase: "other"

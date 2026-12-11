@@ -7,6 +7,7 @@ from collections.abc import Callable
 import contextlib
 from contextvars import Token
 import logging
+import time
 from typing import TYPE_CHECKING, Any
 
 from deeptutor.core.stream import StreamEvent, StreamEventType
@@ -65,6 +66,75 @@ if TYPE_CHECKING:
     from deeptutor.services.session.protocol import SessionStoreProtocol
 
 logger = logging.getLogger(__name__)
+
+
+# [local patch: P-056] Compaction notices: durable ``system`` rows that the
+# frontend renders from ``metadata.kind == "compaction"``. They are never
+# prompt material (ContextBuilder filters them); ``content`` is only a fallback
+# label for clients that ignore metadata.
+def _is_compaction_notice(message: dict[str, Any]) -> bool:
+    metadata = message.get("metadata")
+    return isinstance(metadata, dict) and metadata.get("kind") == "compaction"
+
+
+async def _add_compaction_notice(
+    store: Any,
+    *,
+    session_id: str,
+    result: Any,
+    auto: bool,
+    started_at: float,
+    ended_at: float,
+) -> None:
+    """[local patch: P-056] Record one successful or failed compaction.
+
+    ``tokens_before`` / ``tokens_after`` are local ``count_tokens`` estimates of
+    the request projection (``tokens_estimated`` says so), not provider usage.
+    The whole write is best-effort: a notice must never break a turn.
+    """
+    try:
+        ok = bool(getattr(result, "compacted", False))
+        failed = not ok and bool(getattr(result, "summary_failed", False))
+        if not ok and not failed:
+            # Nothing was folded (history already fit): no notice to show.
+            return
+        if ok:
+            reason = ""
+            content = "对话历史已压缩（自动）" if auto else "对话历史已压缩（手动）"
+        else:
+            reason = str(getattr(result, "summary_error", "") or "error")
+            content = "对话历史压缩失败"
+        await store.add_message(
+            session_id=session_id,
+            role="system",
+            content=content,
+            metadata={
+                "kind": "compaction",
+                "auto": auto,
+                "status": "ok" if ok else "failed",
+                "tokens_before": int(getattr(result, "tokens_before", 0) or 0),
+                "tokens_after": int(getattr(result, "token_count", 0) or 0),
+                "dropped_turns": int(getattr(result, "dropped_turns", 0) or 0),
+                "started_at": float(started_at),
+                "ended_at": float(ended_at),
+                "reason": reason,
+                # extra (not required by the frontend contract): both token
+                # numbers are estimates, so consumers never present them as
+                # provider-exact counts.
+                "tokens_estimated": True,
+            },
+        )
+    except Exception:
+        logger.warning("Unable to persist the compaction notice", exc_info=True)
+
+
+def _auto_inject_memory(*, side_chat_context: bool) -> bool:
+    # [local patch: P-053] L3 memory holds workspace-wide teaching style
+    # preferences (language, derivation depth, figure conventions, answer
+    # format). They matter in every ordinary conversation, not just mastery
+    # turns. Isolated side chats stay independent of the main mission's
+    # memory, exactly as before.
+    return not side_chat_context
 
 
 class TurnExecutor:
@@ -579,10 +649,18 @@ class TurnExecutor:
             )
 
             async def _emit_context_event(event: StreamEvent) -> None:
+                # [local patch: P-049] Surface only the summarizer's status
+                # events so the frontend can show "compressing history"; its
+                # CONTENT carries the private summary text and must stay hidden.
+                if getattr(event, "stage", "") == "summarize_context":
+                    if event.type != StreamEventType.CONTENT:
+                        await self._publish_live_event(execution, event)
+                    return
                 if event.source in {"context", "context_builder"}:
                     return
                 await self._publish_live_event(execution, event)
 
+            history_started_at = time.time()
             history_result = await builder.build(
                 session_id=session_id,
                 llm_config=llm_config,
@@ -590,12 +668,49 @@ class TurnExecutor:
                 on_event=_emit_context_event,
                 leaf_message_id=branch_parent_id,
             )
+            history_ended_at = time.time()
+            # [local patch: P-056] Persist a UI-only notice so the user can see
+            # that this turn condensed history (the frontend renders it from
+            # ``metadata.kind == "compaction"``; ContextBuilder skips it as
+            # prompt material). Never let a notice failure break the turn.
+            await _add_compaction_notice(
+                self.store,
+                session_id=session_id,
+                result=history_result,
+                auto=True,
+                started_at=history_started_at,
+                ended_at=history_ended_at,
+            )
+            # [local patch: mastery-l3-memory] The mastery composer never sends
+            # ``memory_references``, so the workspace-wide L3 preferences
+            # (teaching style, language, pacing) never reached a mastery turn.
+            # Read them on every ordinary turn; P-053 widened this from
+            # mastery-only to all non-side chats. Two deliberate differences
+            # from the old explicit path: a disabled memory module now skips
+            # injection instead of aborting the turn, and a failed read is
+            # logged rather than propagated — memory must never be able to
+            # break a lesson.
+            from deeptutor.modules.catalog import module_enabled
+
+            auto_memory = _auto_inject_memory(side_chat_context=side_chat_context)
             memory_context = ""
-            if memory_references:
-                require_module("memory")
+            if (memory_references or auto_memory) and module_enabled("memory"):
                 from deeptutor.services.memory import get_memory_store
 
-                memory_context = get_memory_store().read_l3_concat()
+                try:
+                    memory_context = get_memory_store().read_l3_concat()
+                except Exception:
+                    logger.warning(
+                        "Unable to read L3 memory; continuing without it",
+                        exc_info=True,
+                    )
+                    memory_context = ""
+                # Without stored memory the store returns a "(No memory
+                # available" placeholder. Never inject that into a mastery
+                # prompt as if it were a learner preference; explicit
+                # references keep their historical output.
+                if auto_memory and memory_context.startswith("(No memory available"):
+                    memory_context = ""
 
             # One snapshot per turn; selected-text tutoring stays independent
             # of an unrelated mission from earlier conversations (#1407).
@@ -719,6 +834,13 @@ class TurnExecutor:
                         history_messages = await self.store.get_messages_for_context(
                             history_session_id
                         )
+                        # [local patch: P-056] a referenced conversation's
+                        # compaction notices are UI rows, not material to read.
+                        history_messages = [
+                            message
+                            for message in history_messages
+                            if not _is_compaction_notice(message)
+                        ]
                         transcript = serialize_referenced_transcript(
                             history_session,
                             history_messages,

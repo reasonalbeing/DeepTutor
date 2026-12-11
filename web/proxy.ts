@@ -48,6 +48,61 @@ function redirectToLogin(
   return response;
 }
 
+const BUILD_ID = process.env.NEXT_PUBLIC_BUILD_ID || "unknown";
+const BUILD_COOKIE = "dt_build";
+
+/**
+ * [local patch: P-034] 客户端拿着旧版本的缓存时，让它把该源的 HTTP 缓存整块丢掉。
+ *
+ * 为什么需要：`no-store`（P-033）只能约束"以后"的缓存条目。部署前就已经躺在浏览器
+ * 缓存里的旧 HTML 仍然"新鲜"，浏览器可以完全不发请求就整页复用，旧 chunk 也已缓存在
+ * 本地——这时无论按 F5、还是在地址栏重新输入地址，都可能真的不联网（2026-11-28 实测：
+ * 页面一直在发 RSC 请求，但文档请求为 0，服务器上旧 chunk 已是 404，页面却照常运行）。
+ *
+ * 做法：文档、RSC、`/api` 透传响应统一带上构建号 cookie；发现客户端手里的构建号
+ * 与当前不同，就回 `Clear-Site-Data: "cache"`（浏览器会丢弃该源的缓存，含旧 HTML
+ * 与旧 chunk），并立即写入新构建号，避免反复清理。这样不需要用户清缓存、不需要换
+ * URL，下一次刷新必然是全新资源。
+ */
+function stampBuild(req: NextRequest, res: NextResponse): NextResponse {
+  const seen = req.cookies.get(BUILD_COOKIE)?.value;
+  if (seen !== BUILD_ID) {
+    res.headers.set("Clear-Site-Data", '"cache"');
+    res.cookies.set(BUILD_COOKIE, BUILD_ID, {
+      path: "/",
+      sameSite: "lax",
+      maxAge: 60 * 60 * 24 * 365,
+    });
+  }
+  return res;
+}
+
+/**
+ * [local patch: P-033] HTML 文档响应禁止缓存。
+ *
+ * 背景（2026-11-27 实测）：Next 给预渲染页面打的响应头是
+ *   Cache-Control: s-maxage=31536000
+ *   x-nextjs-prerender: 1,1
+ * 部署新版本后，浏览器手里那份旧 HTML 仍然"新鲜"，它引用的旧 chunk 又在自己的
+ * 磁盘缓存里，于是整页可以完全不用服务器就跑起来——普通 F5、甚至在地址栏重新
+ * 输入地址都可能命中缓存。表现为"新版本部署了，页面还是旧的"。
+ *
+ * 只对文档请求（Accept 含 text/html）加 no-store：静态资源是内容哈希命名，
+ * 仍然走原来的长期缓存，刷新性能与首屏速度不受影响。验收：
+ *   (Invoke-WebRequest 'http://<frontend-host>:<port>/' -UseBasicParsing).Headers['Cache-Control']
+ * 期望 `no-store, must-revalidate`，不再是 s-maxage=31536000。
+ */
+function documentResponse(req: NextRequest): NextResponse {
+  const response = NextResponse.next();
+  const accept = req.headers.get("accept") ?? "";
+  if (accept.includes("text/html")) {
+    response.headers.set("Cache-Control", "no-store, must-revalidate");
+    response.headers.set("Pragma", "no-cache");
+    response.headers.set("Expires", "0");
+  }
+  return stampBuild(req, response);
+}
+
 export function proxy(req: NextRequest): NextResponse {
   const { pathname, search } = req.nextUrl;
 
@@ -65,14 +120,19 @@ export function proxy(req: NextRequest): NextResponse {
   //    This keeps the URL knowledge in one place (the entrypoint + system.json)
   //    rather than baked into the frontend bundle.
   if (isBackendPath(pathname)) {
-    return NextResponse.rewrite(new URL(pathname + search, API_BASE_URL), {
-      request: {
-        headers: prepareBackendForwardHeaders(req.headers, {
-          allowWebSocketUpgrade:
-            req.method === "GET" && isWebSocketPath(pathname),
-        }),
-      },
-    });
+    // [local patch: P-034] 透传响应也带构建号：旧页面即便只在发数据请求，
+    // 也能被这条头触发一次缓存清理。
+    return stampBuild(
+      req,
+      NextResponse.rewrite(new URL(pathname + search, API_BASE_URL), {
+        request: {
+          headers: prepareBackendForwardHeaders(req.headers, {
+            allowWebSocketUpgrade:
+              req.method === "GET" && isWebSocketPath(pathname),
+          }),
+        },
+      }),
+    );
   }
 
   // 2. Auth gate — multi-user mode only. Disabled by default, and never blocks
@@ -80,7 +140,7 @@ export function proxy(req: NextRequest): NextResponse {
   //    isAuthExempt: that exemption is what keeps the logo/banner images
   //    loading once login is enabled — issue #599).
   if (!AUTH_ENABLED || isAuthExempt(pathname)) {
-    return NextResponse.next();
+    return documentResponse(req);
   }
 
   const token = req.cookies.get(COOKIE_NAME)?.value;
@@ -88,7 +148,7 @@ export function proxy(req: NextRequest): NextResponse {
     return redirectToLogin(req, { clearCookie: Boolean(token) });
   }
 
-  return NextResponse.next();
+  return documentResponse(req);
 }
 
 export const config = {
